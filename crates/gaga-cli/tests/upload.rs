@@ -7,6 +7,94 @@ use serde_json::Value;
 use std::process::Command;
 
 #[test]
+fn first_backup_with_a_workload_role_and_offline_index() {
+    let server = Server::start();
+    server.state.lock().unwrap().role_key = Some("BACKUP");
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_gaga"))
+            .env_clear()
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("{}/role", server.url()),
+            )
+            .env("AWS_ENDPOINT_URL", server.url())
+            .env("AWS_MAX_ATTEMPTS", "1")
+            .args(["--region", "eu-west-1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let archive = "s3://photos/archives/check.gga";
+    let index = "s3://photos/archives/check.ggi";
+    let discover = ["objects", "s3://photos/archives/", "--indexes-only"];
+    assert!(run(&discover).is_empty());
+    std::fs::create_dir(root.path().join("input")).unwrap();
+    let original = b"My first archive\n";
+    std::fs::write(root.path().join("input/hello.txt"), original).unwrap();
+    let pack = |mode| {
+        run(&[
+            "pack",
+            "./input",
+            "-o",
+            archive,
+            "--storage-class",
+            "STANDARD",
+            mode,
+        ])
+    };
+    let requests_before = server.state.lock().unwrap().events.len();
+    pack("--dry-run");
+    assert_eq!(server.state.lock().unwrap().events.len(), requests_before);
+    assert!(server.state.lock().unwrap().objects.is_empty());
+    pack("--resumable");
+    assert_eq!(run(&discover).trim(), index);
+    assert_eq!(run(&["ls", index, "*.txt"]).trim(), "hello.txt");
+    let status: Value = serde_json::from_str(&run(&["status", archive, "--json"])).unwrap();
+    assert_eq!(status["available"], true);
+    run(&["index", archive, "-o", "./offline.ggi"]);
+    let offline = Command::new(env!("CARGO_BIN_EXE_gaga"))
+        .env_clear()
+        .current_dir(root.path())
+        .args(["ls", "./offline.ggi"])
+        .output()
+        .unwrap();
+    assert!(offline.status.success());
+    assert_eq!(offline.stdout, b"hello.txt\n");
+    run(&[
+        "extract",
+        archive,
+        "--index-url",
+        index,
+        "--literal",
+        "hello.txt",
+        "-o",
+        "./restored",
+    ]);
+    assert_eq!(
+        std::fs::read(root.path().join("restored/hello.txt")).unwrap(),
+        original
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects.len(), 2);
+    assert!(state.signing_keys.iter().all(|key| key == "BACKUP"));
+    assert_eq!(
+        std::fs::read(root.path().join("offline.ggi")).unwrap(),
+        state.objects["archives/check.ggi"].data
+    );
+}
+
+#[test]
 fn cli_plans_then_packs_and_uploads_without_overwrite() {
     let server = Server::start();
     let root = tempfile::tempdir().unwrap();

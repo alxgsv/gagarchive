@@ -12,6 +12,8 @@ The Rust [Application API](crates/gaga-app/src/lib.rs) and [gaga CLI](#local-cli
 support local archives on Unix and remote reads over
 [HTTP(S)](#reading-over-http) and [Amazon S3](#reading-from-amazon-s3).
 Experimental [direct S3 writes](#storing-archives-in-amazon-s3) are available.
+Follow the [AWS setup guide](docs/aws-setup.md) to create a private bucket,
+sign in and verify your first backup.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust
@@ -374,6 +376,8 @@ operation. A failed file never appears at its final extraction path.
 
 The default CLI can browse a detached index while its archive is in
 Deep Archive. Reading, listing and uploading never initiate restoration.
+The [AWS setup guide](docs/aws-setup.md) includes separate example policies
+for [daily access](docs/aws-daily-policy.json) and [restore requests](docs/aws-restore-policy.json).
 
 ### Choose an identity
 
@@ -389,8 +393,9 @@ gaga ls s3://my-archive/archives/photos.2024.ggi --region eu-west-1
 ```
 
 **On a workstation**, use a named profile. For [AWS Login](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html)
-with a recent AWS CLI v2, sign in through your browser and check the
-account and principal ARN before reading data.
+use AWS CLI 2.32.0 or newer and a daily IAM identity with
+`SignInLocalDevelopmentAccess`. Sign in through your browser and check
+the account and principal ARN before reading data.
 
 ```sh
 aws login --profile backup

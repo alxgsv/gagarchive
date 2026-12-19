@@ -291,6 +291,48 @@ fn sso_cache(root: &Path) {
 }
 
 #[test]
+fn setup_guide_switches_sso_roles_before_restore_submission() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    sso_cache(root.path());
+    let config = [("backup", "GagaDaily"), ("backup-restore", "GagaRestore")]
+        .map(|(name, role)| format!("[profile {name}]\nsso_start_url=https://example.invalid/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name={role}\n"))
+        .concat();
+    std::fs::write(root.path().join("config"), config).unwrap();
+
+    // Follow the guide's profile assignments without executing Markdown as a script.
+    let mut profile = "";
+    let mut preview = false;
+    for line in include_str!("../../../docs/aws-setup.md").lines() {
+        if let Some(name) = line.strip_prefix("profile=") {
+            profile = name;
+        } else if line.starts_with("gaga_backup restore ") {
+            let mut cli = command(&server, root.path());
+            cli.env("AWS_ENDPOINT_URL_SSO", server.url()).args([
+                "--profile",
+                profile,
+                "restore",
+                "s3://photos/lifecycle.gga",
+            ]);
+            if line.contains("--dry-run") {
+                run(&mut cli, &["--dry-run"], 0);
+                assert_eq!(server.trace().last().unwrap().principal, "SSOKEY");
+                assert!(server.trace().iter().all(|r| r.restore_xml.is_none()));
+                preview = true;
+            } else {
+                assert!(preview);
+                run(&mut cli, &[], 0);
+                break;
+            }
+        }
+    }
+    let trace = server.trace();
+    let posts: Vec<_> = trace.iter().filter(|r| r.restore_xml.is_some()).collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].principal, "RESTOREKEY");
+}
+
+#[test]
 fn explicit_profile_respects_retry_limit_during_sso_lookup() {
     let server = Server::start();
     let root = tempfile::tempdir().unwrap();

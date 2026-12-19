@@ -1,0 +1,36 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DiscoverObjectsAndCheckUnusedNames",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::example-gaga-backup"
+    },
+    {
+      "Sid": "ReadPublishAndResume",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:PutObject",
+        "s3:ListMultipartUploadParts",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::example-gaga-backup/archives/*.gga",
+        "arn:aws:s3:::example-gaga-backup/archives/*.ggi",
+        "arn:aws:s3:::example-gaga-backup/.gaga/jobs/*/index.stage"
+      ]
+    },
+    {
+      "Sid": "CleanUpStagedIndexes",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::example-gaga-backup/.gaga/jobs/*/index.stage"
+    }
+  ]
+}

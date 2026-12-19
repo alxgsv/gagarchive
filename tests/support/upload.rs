@@ -130,7 +130,10 @@ impl State {
         body: Vec<u8>,
     ) {
         let (key, query) = path.split_once('?').unwrap_or((path, ""));
-        let key = key.strip_prefix("/photos/").unwrap();
+        let key = match key {
+            "/photos" => "",
+            _ => key.strip_prefix("/photos/").unwrap(),
+        };
         let signer = h["authorization"]
             .split_once("Credential=")
             .unwrap()
@@ -179,6 +182,20 @@ impl State {
                 let xml = "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>";
                 send(200, "", xml, xml.len());
             }
+            "GET" if key.is_empty() && query.contains("list-type=2") => {
+                assert!(query.contains("prefix=archives%2F"));
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for (name, obj) in &self.objects {
+                    if name.starts_with("archives/") {
+                        xml += &format!(
+                            "<Contents><Key>{name}</Key><Size>{}</Size></Contents>",
+                            obj.data.len()
+                        );
+                    }
+                }
+                xml += "</ListBucketResult>";
+                send(200, "", &xml, xml.len());
+            }
             "GET" if query.contains("uploadId=fixture") => {
                 if self.expired || !self.pending.contains_key(key) {
                     let xml = "<Error><Code>NoSuchUpload</Code></Error>";
@@ -207,6 +224,26 @@ impl State {
                     parts.next().is_some()
                 );
                 send(200, "", &xml, xml.len());
+            }
+            "GET" if h.contains_key("range") => {
+                let data = &self.objects[key].data;
+                let len = data.len();
+                let (start, end) = if h["range"] == "bytes=-64" {
+                    (len.saturating_sub(64), len - 1)
+                } else {
+                    assert_eq!(h["if-match"], "\"done\"");
+                    let (a, b) = h["range"]
+                        .strip_prefix("bytes=")
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    (a.parse().unwrap(), b.parse().unwrap())
+                };
+                let bytes = &data[start..=end];
+                let headers =
+                    format!("ETag: \"done\"\r\nContent-Range: bytes {start}-{end}/{len}\r\n");
+                send(206, &headers, "", bytes.len());
+                stream.write_all(bytes).unwrap();
             }
             "GET" => {
                 assert!(

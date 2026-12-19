@@ -177,6 +177,9 @@ fn respond(stream: &mut TcpStream, request: &Request, pending: &mut bool, ready:
         );
     }
     if request.principal == "sso" {
+        if request.path.contains("GagaRestore") {
+            return reply(200,"Content-Type: application/json\r\n",br#"{"roleCredentials":{"accessKeyId":"RESTOREKEY","secretAccessKey":"fixtureOnlySecret","sessionToken":"fixtureOnlyToken","expiration":4070908800000}}"#);
+        }
         return reply(200,"Content-Type: application/json\r\n",br#"{"roleCredentials":{"accessKeyId":"SSOKEY","secretAccessKey":"fixtureOnlySecret","sessionToken":"fixtureOnlyToken","expiration":4070908800000}}"#);
     }
     if request.principal == "web" {
