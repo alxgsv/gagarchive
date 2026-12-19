@@ -220,7 +220,8 @@ enum Command {
     },
     /// Archive a file or the contents of a directory.
     Pack {
-        /// Checkpoint local packing. Ctrl+C pauses the job.
+        /// Checkpoint packing. Ctrl+C pauses the job.
+        #[cfg_attr(feature="s3",arg(conflicts_with_all=["dry_run","work_dir"]))]
         #[arg(long)]
         resumable: bool,
         source: PathBuf,
@@ -544,17 +545,25 @@ fn run(cli: Cli) -> Result<()> {
             #[cfg(feature = "s3")]
             for status in gaga_app::s3::UploadJobs::new(root)?.list()? {
                 let phase = status.phase.as_str();
+                let kind = if status.direct_pack {
+                    "s3-pack"
+                } else {
+                    "upload"
+                };
+                let estimate = status.archive_bytes_estimated;
                 emit(
                     &mut out,
                     cli.json,
-                    json!({"kind":"upload","id":status.id,"phase":phase,"running":status.running,"pause_requested":status.pause_requested,
+                    json!({"kind":kind,"estimated":estimate,"id":status.id,"phase":phase,"running":status.running,"pause_requested":status.pause_requested,
                     "confirmed_bytes":status.confirmed_bytes,"archive_bytes":status.archive_bytes}),
                     format_args!(
-                        "{}  {}  {}  {}/{} bytes",
+                        "{}  {}  {}  {}  {}/{}{} bytes",
                         status.id,
+                        kind,
                         phase,
                         if status.running { "running" } else { "idle" },
                         status.confirmed_bytes,
+                        if estimate { "≤" } else { "" },
                         status.archive_bytes
                     ),
                 )?;
@@ -658,17 +667,26 @@ fn run(cli: Cli) -> Result<()> {
             };
             #[cfg(feature = "s3")]
             if let Some(uri) = s3_uri(&output) {
-                if resumable {
-                    return Err(Error::new(
-                        ErrorKind::Unsupported,
-                        "resumable pack requires a local destination",
-                    ));
-                }
                 let dest = gaga_app::s3::S3Uri::parse_object(uri)?;
                 let mut options = PackOptions::s3(source, dest);
                 options.compression = compression;
                 options.limits = limits;
                 options.max_inventory_bytes = max_inventory_bytes;
+                if resumable {
+                    let jobs = gaga_app::s3::UploadJobs::new(job_root(cli.jobs_dir)?)?;
+                    let client = cli.aws.client()?;
+                    let id = jobs.create_pack(
+                        &client,
+                        &options,
+                        transfer.options(),
+                        gaga_app::s3::AwsOptions {
+                            profile: cli.aws.profile,
+                            region: cli.aws.region,
+                        },
+                        &ctx,
+                    )?;
+                    return resume_upload(&jobs, &id, &client, &mut out, cli.json, &mut ctx);
+                }
                 let job = cli.aws.client()?.pack(&options, transfer.options(), &ctx)?;
                 return send_transfer(job, transfer.dry_run, &mut out, cli.json, &mut ctx);
             } else if transfer.dry_run

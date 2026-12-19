@@ -1,8 +1,8 @@
-//! Persistent, opt-in uploads of verified local archives.
+//! Persistent uploads of existing archives and direct packing jobs.
 mod worker;
 
 use super::{ArchiveClass, AwsOptions, S3Client, S3Uri, TransferOptions};
-use crate::{Error, ErrorKind, Limits, OperationContext, Result, local::io_error};
+use crate::{Error, ErrorKind, Limits, OperationContext, PackOptions, Result, local::io_error};
 use rusqlite::{Connection, OpenFlags, params};
 use std::fs::{self, File, Metadata};
 use std::os::unix::{
@@ -33,7 +33,10 @@ pub struct JobStatus {
     pub running: bool,
     pub pause_requested: bool,
     pub confirmed_bytes: u64,
+    /// Upper bound during direct packing, exact size once the index is complete.
     pub archive_bytes: u64,
+    pub direct_pack: bool,
+    pub archive_bytes_estimated: bool,
     pub aws: AwsOptions,
 }
 #[derive(Debug, Default)]
@@ -54,6 +57,7 @@ struct Job {
     dir: PathBuf,
     id: String,
     source: PathBuf,
+    direct_pack: bool,
     identity: String,
     archive: S3Uri,
     index: S3Uri,
@@ -76,6 +80,18 @@ pub(super) fn identity(m: &Metadata) -> String {
         m.ctime(),
         m.ctime_nsec()
     )
+}
+
+enum Input<'a> {
+    Archive {
+        identity: String,
+        digest: String,
+    },
+    Pack {
+        options: &'a PackOptions<S3Uri>,
+        uuid: [u8; 16],
+        directory: bool,
+    },
 }
 
 impl UploadJobs {
@@ -109,6 +125,64 @@ impl UploadJobs {
             ctx,
         )?;
         let (dir, plan, source_id, digest) = transfer.prepare_job(&ctx.cancellation)?;
+        self.create(
+            client,
+            dir,
+            plan,
+            &path,
+            Input::Archive {
+                identity: source_id,
+                digest,
+            },
+            options.aws,
+        )
+    }
+
+    /// Freeze local input for a bounded-space multipart job. The job store
+    /// supplies the work directory. Only resume sends S3 requests.
+    pub fn create_pack(
+        &self,
+        client: &S3Client,
+        options: &PackOptions<S3Uri>,
+        mut transfer: TransferOptions,
+        aws: AwsOptions,
+        ctx: &OperationContext<'_>,
+    ) -> Result<String> {
+        ctx.cancellation.check()?;
+        if transfer.work_dir.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "resumable jobs use the jobs directory",
+            ));
+        }
+        transfer.work_dir = Some(self.root.clone());
+        let mut options = options.clone();
+        options.source = crate::pack::jobs::job_source(&self.root, &options.source)?;
+        let (dir, plan, uuid, directory) =
+            client.pack(&options, transfer, ctx)?.prepare_pack_job()?;
+        self.create(
+            client,
+            dir,
+            plan,
+            &options.source,
+            Input::Pack {
+                options: &options,
+                uuid,
+                directory,
+            },
+            aws,
+        )
+    }
+
+    fn create(
+        &self,
+        client: &S3Client,
+        dir: tempfile::TempDir,
+        plan: super::TransferPlan,
+        path: &Path,
+        input: Input<'_>,
+        aws: AwsOptions,
+    ) -> Result<String> {
         let id = dir
             .path()
             .file_name()
@@ -119,7 +193,8 @@ impl UploadJobs {
             .to_owned();
         File::create_new(dir.path().join("worker.lock")).map_err(io_error("create job lock"))?;
         let mut db = Connection::open(dir.path().join("creating.sqlite")).map_err(sql)?;
-        db.execute_batch("PRAGMA synchronous=FULL;").map_err(sql)?;
+        db.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA synchronous=FULL;")
+            .map_err(sql)?;
         let tx = db.transaction().map_err(sql)?;
         tx.execute_batch("PRAGMA user_version=1;
             CREATE TABLE job(source BLOB, identity TEXT, bucket TEXT, archive TEXT, idx TEXT, stage TEXT,
@@ -127,6 +202,17 @@ impl UploadJobs {
             phase TEXT, pause INTEGER);
             CREATE TABLE uploads(key TEXT PRIMARY KEY, upload_id TEXT NOT NULL);
             CREATE TABLE parts(key TEXT, number INTEGER, start INTEGER, length INTEGER, sha BLOB, etag TEXT, PRIMARY KEY(key,number));").map_err(sql)?;
+        let (source_id, digest) = match input {
+            Input::Archive { identity, digest } => (identity, digest),
+            Input::Pack {
+                options,
+                uuid,
+                directory,
+            } => {
+                worker::init_pack(&tx, dir.path(), options, uuid, directory)?;
+                (String::new(), String::new())
+            }
+        };
         tx.execute(
             "INSERT INTO job VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'writing',0)",
             params![
@@ -142,12 +228,9 @@ impl UploadJobs {
                 plan.max_index_bytes,
                 plan.part_bytes,
                 plan.storage_class.as_str(),
-                options.aws.profile,
-                options.aws.region.or_else(|| client
-                    .s3
-                    .config()
-                    .region()
-                    .map(|r| r.as_ref().to_owned()))
+                aws.profile,
+                aws.region
+                    .or_else(|| client.s3.config().region().map(|r| r.as_ref().to_owned()))
             ],
         )
         .map_err(sql)?;
@@ -174,13 +257,14 @@ impl UploadJobs {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sql)?;
-        if db
+        let direct_pack = match db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .map_err(sql)?
-            != 1
         {
-            return Err(JobFailure::InvalidJournal.error());
-        }
+            1 => false,
+            2 => true,
+            _ => return Err(JobFailure::InvalidJournal.error()),
+        };
         db.execute_batch("PRAGMA synchronous=FULL;").map_err(sql)?;
         let mut stmt = db
             .prepare(
@@ -196,6 +280,12 @@ impl UploadJobs {
         let text = |i: usize| row.get::<_, String>(i).map_err(sql);
         let uri = |i| S3Uri::parse_object(&format!("s3://{}/{}", text(2)?, text(i)?));
         let source = PathBuf::from(std::ffi::OsString::from_vec(row.get(0).map_err(sql)?));
+        // Older direct jobs may have persisted an absolute path ending in "/.".
+        let source = if direct_pack {
+            source.components().collect()
+        } else {
+            source
+        };
         let identity = text(1)?;
         let (archive, index, stage) = (uri(3)?, uri(4)?, uri(5)?);
         let (uuid, digest) = (text(6)?, text(7)?);
@@ -228,6 +318,7 @@ impl UploadJobs {
             dir,
             id: id.into(),
             source,
+            direct_pack,
             identity,
             archive,
             index,
@@ -261,6 +352,8 @@ impl UploadJobs {
             pause_requested,
             confirmed_bytes,
             archive_bytes: job.size,
+            direct_pack: job.direct_pack,
+            archive_bytes_estimated: job.direct_pack && job.digest.is_empty(),
             aws: job.aws,
         })
     }
@@ -298,7 +391,7 @@ impl UploadJobs {
         client: &S3Client,
         ctx: &mut OperationContext<'_>,
     ) -> Result<ResumeReport> {
-        let job = self.open(id)?;
+        let mut job = self.open(id)?;
         let _lock = lock(&job.dir)?;
         job.run(client, ctx)
     }

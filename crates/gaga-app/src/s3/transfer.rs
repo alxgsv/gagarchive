@@ -83,7 +83,7 @@ struct Existing {
     limits: Limits,
 }
 
-fn uuid(id: [u8; 16]) -> String {
+pub(super) fn uuid(id: [u8; 16]) -> String {
     let s = hex::encode(id);
     format!(
         "{}-{}-{}-{}-{}",
@@ -568,6 +568,13 @@ impl Transfer {
 }
 
 impl Transfer {
+    pub(super) fn prepare_pack_job(self) -> Result<(TempDir, TransferPlan, [u8; 16], bool)> {
+        let Input::Pack(pack, id) = self.source else {
+            return Err(Error::new(ErrorKind::Unsupported, "expected a packing job"));
+        };
+        Ok((self.job, self.plan, id, pack.is_directory()))
+    }
+
     /// Verify once before accepting a resumable upload. Persist the exact
     /// embedded suffix so final publication does not need the source file.
     pub(super) fn prepare_job(

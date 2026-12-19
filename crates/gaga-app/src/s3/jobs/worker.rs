@@ -1,3 +1,4 @@
+mod direct;
 use super::*;
 use crate::s3::{
     auth::{run, sdk_error},
@@ -11,6 +12,7 @@ use aws_sdk_s3::{
     types::{ChecksumMode, StorageClass},
 };
 use base64::prelude::*;
+pub(super) use direct::init_pack;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
@@ -420,7 +422,20 @@ impl Job {
             BTreeMap::new()
         };
         let replayed = self.replay_pending(client, token, key, &mut remote, stats)?;
-        let size = self.length(key);
+        let streaming = self.direct_pack && key == &self.archive;
+        let size = if streaming && self.state()?.0 == JobPhase::Writing {
+            // The next part is still local. Reconcile only the sealed prefix.
+            let end: u64 = self
+                .db
+                .query_row("SELECT durable FROM packing", [], |r| r.get(0))
+                .map_err(sql)?;
+            if end > self.size {
+                return Err(integrity());
+            }
+            end - end % self.part_bytes
+        } else {
+            self.length(key)
+        };
         let spool = self.dir.join("part");
         for number in 1..=size.div_ceil(self.part_bytes) as i32 {
             self.check(token)?;
@@ -449,6 +464,14 @@ impl Job {
                 }
                 pair
             } else {
+                if streaming {
+                    // Completed inputs may have disappeared. Never overwrite
+                    // an unrelated receipt or combine two versions of a file.
+                    return Err(Error::new(
+                        ErrorKind::Integrity,
+                        "a confirmed direct upload part is missing or changed",
+                    ));
+                }
                 // Until the SQLite insert succeeds no durable record needs
                 // this file. Release even a partially written spool on error.
                 let guard = tempfile::TempPath::try_from_path(&spool)
@@ -480,7 +503,7 @@ impl Job {
                 sha256,
                 etag,
             })?;
-            if key == &self.archive {
+            if key == &self.archive && !streaming {
                 ctx.report(Progress {
                     input_bytes: start + len,
                     output_bytes: start + len,
@@ -513,7 +536,7 @@ impl Job {
     }
 
     pub(super) fn run(
-        &self,
+        &mut self,
         client: &S3Client,
         ctx: &mut OperationContext<'_>,
     ) -> Result<ResumeReport> {
@@ -524,6 +547,7 @@ impl Job {
             JobPhase::Cancelled => return Err(JobFailure::Cancelled.error()),
             _ => {}
         }
+        ctx.cancellation.check()?;
         self.db.execute("UPDATE job SET pause=0", []).map_err(sql)?;
         let s3 = &client.s3;
         let token = ctx.cancellation.clone();
@@ -533,7 +557,20 @@ impl Job {
                 return Err(integrity());
             }
             multipart::check_free(s3, &self.index)?;
+            let streamed = self.direct_pack && phase == JobPhase::Writing;
+            if streamed {
+                let (info, digest) = self.stream_archive(s3, &token, ctx, &mut stats)?;
+                self.size = info.archive_size;
+                self.index_size = info.index_size;
+                self.digest = digest;
+            }
+            // Reconcile the sealed manifest, including a possible final
+            // short part. Never count bytes sent in this invocation as reused.
+            let reused = stats.reused_bytes;
             let archive = self.prepare_parts(s3, &self.archive, &token, ctx, &mut stats)?;
+            if streamed {
+                stats.reused_bytes = reused;
+            }
             // Once completion was attempted, even a failed HEAD on a
             // subsequent run must never re-enable destructive cancellation.
             if phase != JobPhase::Completing {
@@ -571,6 +608,12 @@ impl Job {
     fn finish(&self, phase: JobPhase) -> Result<()> {
         remove_file(&self.dir.join("part"))?;
         remove_file(&self.dir.join("index.stage"))?;
+        if self.direct_pack {
+            remove_file(&self.dir.join("inventory.sqlite"))?;
+            self.db
+                .execute_batch("DROP TABLE IF EXISTS done;")
+                .map_err(sql)?;
+        }
         self.advance(phase)?;
         Ok(())
     }

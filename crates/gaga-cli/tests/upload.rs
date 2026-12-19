@@ -144,6 +144,15 @@ fn fresh_process_recovers_job_after_a_lost_response() {
 
 #[test]
 fn killed_worker_replays_spooled_part_without_the_original_file() {
+    restart_after_kill(false)
+}
+
+#[test]
+fn killed_direct_pack_resumes_with_rotated_credentials_without_original_input() {
+    restart_after_kill(true)
+}
+
+fn restart_after_kill(direct: bool) {
     use std::process::Stdio;
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -169,8 +178,19 @@ fn killed_worker_replays_spooled_part_without_the_original_file() {
     let (notify, ready) = channel();
     let (release, wait) = channel();
     server.state.lock().unwrap().part_barrier = Some((notify, wait));
+    let args: &[&str] = if direct {
+        &[
+            "pack",
+            "--resumable",
+            "test.gga",
+            "-o",
+            "s3://photos/test.gga",
+        ]
+    } else {
+        &["upload", "--resumable", "test.gga", "s3://photos/"]
+    };
     let mut child = cli()
-        .args(["upload", "--resumable", "test.gga", "s3://photos/"])
+        .args(args)
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -188,13 +208,34 @@ fn killed_worker_replays_spooled_part_without_the_original_file() {
     let dir = root
         .path()
         .join(format!(".local/state/gaga/jobs/.gaga-upload-{id}"));
-    assert_eq!(std::fs::read(dir.join("part")).unwrap(), bytes);
+    let pending = std::fs::read(dir.join("part")).unwrap();
+    if direct {
+        assert_eq!(job["kind"], "s3-pack");
+        assert_eq!(job["phase"], "staging");
+        assert!(pending.ends_with(&std::fs::read(dir.join("index.stage")).unwrap()));
+    } else {
+        assert_eq!(pending, bytes);
+    }
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .signing_keys
+            .iter()
+            .all(|s| s == "TEST")
+    );
     assert!(
         !String::from_utf8_lossy(&std::fs::read(dir.join("job.sqlite")).unwrap())
             .contains("test-only-credential")
     );
     std::fs::remove_file(path).unwrap();
-    let result = cli().args(["resume", id]).output().unwrap();
+    let result = cli()
+        .env("AWS_ACCESS_KEY_ID", "ROTATED")
+        .env("AWS_SECRET_ACCESS_KEY", "new-fixture-secret")
+        .args(["resume", id])
+        .output()
+        .unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -202,7 +243,13 @@ fn killed_worker_replays_spooled_part_without_the_original_file() {
     );
     assert!(!dir.join("part").exists());
     let state = server.state.lock().unwrap();
-    assert_eq!(state.objects["test.gga"].data, bytes);
+    assert_eq!(state.objects["test.gga"].data, pending);
+    assert!(
+        state.objects["test.gga"]
+            .data
+            .ends_with(&state.objects["test.ggi"].data)
+    );
+    assert_eq!(state.signing_keys.last().unwrap(), "ROTATED");
     assert_eq!(
         state
             .accepted
@@ -226,4 +273,64 @@ fn empty_home_requires_an_explicit_workspace() {
     assert_eq!(result.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&result.stderr).contains("--jobs-dir"));
     assert!(!root.path().join(".local").exists());
+}
+
+#[test]
+fn direct_pack_of_current_directory_rejects_a_symlink_swap_on_resume() {
+    for source in [".", "./"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        let server = Server::start();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("file"), b"original").unwrap();
+        let cli = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaga"));
+            cmd.env_clear()
+                .current_dir(root)
+                .env("TMPDIR", root)
+                .env("HOME", root)
+                .env("GAGA_JOBS_DIR", root.join("jobs"))
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_ACCESS_KEY_ID", "TEST")
+                .env("AWS_SECRET_ACCESS_KEY", "fixture")
+                .env("AWS_MAX_ATTEMPTS", "1")
+                .env("AWS_ENDPOINT_URL", server.url())
+                .arg("--json");
+            cmd
+        };
+        // Leave a durable job before any entries have been encoded.
+        server.state.lock().unwrap().deny_index_head = true;
+        let first = cli()
+            .current_dir(&src)
+            .args([
+                "pack",
+                source,
+                "-o",
+                "s3://photos/current.gga",
+                "--resumable",
+            ])
+            .output()
+            .unwrap();
+        assert!(!first.status.success());
+        server.state.lock().unwrap().deny_index_head = false;
+        let listing = cli().arg("jobs").output().unwrap();
+        let job: Value = serde_json::from_slice(&listing.stdout).unwrap();
+        assert_eq!(job["phase"], "writing");
+        let id = job["id"].as_str().unwrap();
+        // Keep the file's identity unchanged so only O_NOFOLLOW can catch this.
+        std::fs::rename(&src, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", &src).unwrap();
+        let resumed = cli().args(["resume", id]).output().unwrap();
+        assert_eq!(resumed.status.code(), Some(8), "{source}: {resumed:?}");
+        assert!(server.state.lock().unwrap().accepted.is_empty());
+        assert!(
+            cli()
+                .args(["cancel", id])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
 }

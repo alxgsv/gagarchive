@@ -25,7 +25,7 @@ fn database(error: rusqlite::Error) -> Error {
     Error::new(kind, "store local inventory").with_source(error)
 }
 
-fn changed() -> Error {
+pub(crate) fn changed() -> Error {
     Error::new(ErrorKind::SourceChanged, "source changed during packing")
 }
 
@@ -343,6 +343,11 @@ pub(crate) struct PreparedPack {
 }
 
 impl PreparedPack {
+    #[cfg(feature = "s3")]
+    pub(crate) fn is_directory(&self) -> bool {
+        self.root_state.directory
+    }
+
     pub(crate) fn new<D>(
         options: &PackOptions<D>,
         job: &Path,

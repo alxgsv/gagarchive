@@ -25,6 +25,7 @@ pub struct State {
     pub part_barrier: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub lose_part: Option<usize>,
     pub accepted: Vec<(String, usize)>,
+    pub signing_keys: Vec<String>,
     pub expired: bool,
     pub missing_bucket: bool,
     pub deny_cleanup: bool,
@@ -115,6 +116,14 @@ impl State {
     ) {
         let (key, query) = path.split_once('?').unwrap_or((path, ""));
         let key = key.strip_prefix("/photos/").unwrap();
+        let signer = h["authorization"]
+            .split_once("Credential=")
+            .unwrap()
+            .1
+            .split('/')
+            .next()
+            .unwrap();
+        self.signing_keys.push(signer.into());
         self.events.push(format!("{method} {key}"));
         let mut send = |status: u16, headers: &str, xml: &str, size: usize| {
             write!(stream,"HTTP/1.1 {status} Response\r\nContent-Length: {size}\r\nConnection: close\r\n{headers}\r\n{xml}").unwrap();

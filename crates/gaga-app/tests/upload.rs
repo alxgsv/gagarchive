@@ -792,3 +792,280 @@ fn missing_earlier_part_and_pending_later_part_both_recover() -> Result<()> {
     );
     Ok(())
 }
+
+fn direct_job(
+    root: &tempfile::TempDir,
+    server: &Server,
+    compression: Compression,
+) -> Result<(UploadJobs, String)> {
+    let store = UploadJobs::new(root.path().join("jobs"))?;
+    let mut options = PackOptions::s3(root.path().join("src"), "s3://photos/direct.gga".parse()?);
+    options.compression = compression;
+    let id = store.create_pack(
+        &client(server),
+        &options,
+        TransferOptions {
+            part_bytes: Some(5 << 20),
+            ..Default::default()
+        },
+        Default::default(),
+        &OperationContext::new(&mut |_| {}),
+    )?;
+    assert!(server.state.lock().unwrap().events.is_empty());
+    assert!(store.status(&id)?.direct_pack);
+    Ok((store, id))
+}
+
+#[test]
+fn direct_pack_recovers_unacknowledged_part_inside_first_file() -> Result<()> {
+    let mut bytes = vec![0; 11 << 20];
+    let mut x = 123456789u64;
+    for chunk in bytes.chunks_exact_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    for compression in [Compression::Store, Compression::Zstandard] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        std::fs::write(root.path().join("src"), &bytes).unwrap();
+        let (jobs, id) = direct_job(&root, &server, compression)?;
+        server.state.lock().unwrap().lose_part = Some(2);
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        assert!(jobs.resume(&id, &client(&server), &mut ctx).is_err());
+        let status = jobs.status(&id)?;
+        assert_eq!(status.confirmed_bytes, 5 << 20);
+        let dir = root.path().join(format!("jobs/.gaga-upload-{id}"));
+        assert_eq!(dir.join("part").metadata().unwrap().len(), 5 << 20);
+        let jobs = UploadJobs::new(root.path().join("jobs"))?;
+        let report = jobs.resume(&id, &client(&server), &mut ctx)?;
+        assert_eq!(report.reused_bytes, 5 << 20);
+        assert_eq!(report.source_bytes_read, bytes.len() as u64);
+        assert!(!dir.join("part").exists());
+        assert!(!dir.join("inventory.sqlite").exists());
+        let status = jobs.status(&id)?;
+        assert_eq!(status.phase, JobPhase::Completed);
+        let state = server.state.lock().unwrap();
+        assert_eq!(
+            state
+                .accepted
+                .iter()
+                .filter(|(key, _)| key == "direct.gga")
+                .map(|(_, n)| *n)
+                .collect::<Vec<_>>(),
+            [1, 2, 2, 3]
+        );
+        let a = &state.objects["direct.gga"].data;
+        assert_eq!(status.archive_bytes, a.len() as u64);
+        let r = Reader::open_pair(
+            &a[..],
+            &state.objects["direct.ggi"].data[..],
+            Default::default(),
+        )?;
+        let mut actual = Vec::new();
+        r.read_to("src", &mut actual)?;
+        assert_eq!(actual, bytes);
+        r.verify()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_pack_reuses_partial_part_and_frozen_entries() -> Result<()> {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a"), b"saved").unwrap();
+    std::fs::write(src.join("b"), b"pending").unwrap();
+    let (jobs, id) = direct_job(&root, &server, Compression::Auto)?;
+    let err = jobs
+        .resume(
+            &id,
+            &client(&server),
+            &mut OperationContext::new(&mut |p| {
+                if p.completed_entries == 1 {
+                    jobs.pause(&id).unwrap();
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    let part = root.path().join(format!("jobs/.gaga-upload-{id}/part"));
+    let original = std::fs::read(&part).unwrap();
+    assert_eq!(original.len(), 37);
+    std::fs::remove_file(src.join("a")).unwrap();
+    std::fs::write(src.join("c"), b"ignored").unwrap();
+    std::fs::write(&part, vec![0; 37]).unwrap();
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert_eq!(
+        jobs.resume(&id, &client(&server), &mut ctx)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Integrity
+    );
+    std::fs::write(&part, original).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&part)
+        .unwrap()
+        .write_all(b"uncommitted")
+        .unwrap();
+    let report = jobs.resume(&id, &client(&server), &mut ctx)?;
+    assert_eq!(report.source_bytes_read, 7);
+    let state = server.state.lock().unwrap();
+    let r = Reader::open_pair(
+        &state.objects["direct.gga"].data[..],
+        &state.objects["direct.ggi"].data[..],
+        Default::default(),
+    )?;
+    r.verify()?;
+    assert_eq!(r.info().entry_count, 2);
+    let mut bytes = Vec::new();
+    r.read_to("a", &mut bytes)?;
+    r.read_to("b", &mut bytes)?;
+    assert_eq!(bytes, b"savedpending");
+    Ok(())
+}
+
+#[test]
+fn direct_pack_replays_an_interrupted_embedded_index_without_originals() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let src = root.path().join("src");
+    // Leave just 32 bytes of the first part for the beginning of the index.
+    std::fs::write(&src, vec![7; (5 << 20) - 64]).unwrap();
+    let (jobs, id) = direct_job(&root, &server, Compression::Store)?;
+    server.state.lock().unwrap().lose_part = Some(1);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert!(jobs.resume(&id, &client(&server), &mut ctx).is_err());
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Writing);
+    std::fs::remove_file(&src).unwrap();
+    let result = jobs.resume(&id, &client(&server), &mut ctx)?;
+    assert_eq!(result.source_bytes_read, 0);
+    let state = server.state.lock().unwrap();
+    let a = &state.objects["direct.gga"].data;
+    let i = &state.objects["direct.ggi"].data;
+    assert!(a.ends_with(i));
+    Reader::open_pair(&a[..], &i[..], Default::default())?.verify()
+}
+
+#[test]
+fn direct_pack_stops_on_changed_input_or_divergent_replay_and_can_cancel() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let src = root.path().join("src");
+    std::fs::write(&src, vec![7; 6 << 20]).unwrap();
+    let (jobs, id) = direct_job(&root, &server, Compression::Store)?;
+    let client = client(&server);
+    let err = jobs
+        .resume(
+            &id,
+            &client,
+            &mut OperationContext::new(&mut |p| {
+                if p.output_bytes >= 5 << 20 {
+                    jobs.pause(&id).unwrap();
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    let dir = root.path().join(format!("jobs/.gaga-upload-{id}"));
+    assert!(!dir.join("part").exists());
+    let db = rusqlite::Connection::open(dir.join("job.sqlite")).unwrap();
+    db.execute("UPDATE packing SET replay=zeroblob(32)", [])
+        .unwrap();
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert_eq!(
+        jobs.resume(&id, &client, &mut ctx).unwrap_err().kind(),
+        ErrorKind::SourceChanged
+    );
+    std::fs::write(src, b"changed").unwrap();
+    assert_eq!(
+        jobs.resume(&id, &client, &mut ctx).unwrap_err().kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(jobs.status(&id)?.confirmed_bytes, 5 << 20);
+    server.state.lock().unwrap().forget_first = true;
+    assert_eq!(
+        jobs.resume(&id, &client, &mut ctx).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
+    jobs.cancel(&id, &client)?;
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Cancelled);
+    assert!(!dir.join("inventory.sqlite").exists());
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.is_empty());
+    assert_eq!(state.accepted.len(), 1);
+    assert!(state.events.iter().any(|e| e == "DELETE direct.gga"));
+    Ok(())
+}
+
+#[test]
+fn failed_part_journal_commit_preserves_prior_entry_boundary() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a"), b"first").unwrap();
+    std::fs::write(src.join("b"), vec![9; 5 << 20]).unwrap();
+    let (jobs, id) = direct_job(&root, &server, Compression::Store)?;
+    let dir = root.path().join(format!("jobs/.gaga-upload-{id}"));
+    let db = rusqlite::Connection::open(dir.join("job.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON parts BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    let client = client(&server);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert!(jobs.resume(&id, &client, &mut ctx).is_err());
+    assert!(server.state.lock().unwrap().accepted.is_empty());
+    assert_eq!(dir.join("part").metadata().unwrap().len(), 5 << 20);
+    assert_eq!(
+        db.query_row("SELECT durable FROM packing", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        37
+    );
+    db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    std::fs::remove_file(src.join("a")).unwrap();
+    let stats = jobs.resume(&id, &client, &mut ctx)?;
+    assert_eq!(stats.source_bytes_read, 5 << 20);
+    let state = server.state.lock().unwrap();
+    let a = &state.objects["direct.gga"].data;
+    let i = &state.objects["direct.ggi"].data;
+    Reader::open_pair(&a[..], &i[..], Default::default())?.verify()
+}
+
+#[test]
+fn legacy_direct_job_normalizes_trailing_dot_before_reopening_source() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("input"), b"saved").unwrap();
+    let (jobs, id) = direct_job(&root, &server, Compression::Store)?;
+    let db = rusqlite::Connection::open(
+        root.path()
+            .join(format!("jobs/.gaga-upload-{id}/job.sqlite")),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE job SET source=?",
+        [src.join(".").as_os_str().as_bytes()],
+    )
+    .unwrap();
+    std::fs::rename(&src, root.path().join("original")).unwrap();
+    std::os::unix::fs::symlink("original", &src).unwrap();
+    let client = client(&server);
+    let err = jobs
+        .resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SourceChanged);
+    assert!(server.state.lock().unwrap().accepted.is_empty());
+    jobs.cancel(&id, &client)
+}

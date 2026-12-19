@@ -46,44 +46,60 @@ with a local output path, including builds without AWS support.
 - [x] Exercise [interruption and corruption](../crates/gaga-app/tests/pack_jobs.rs)
   and [restart in a fresh process](../crates/gaga-cli/tests/pack_jobs.rs).
 
+## Third increment — direct packing to S3
+
+The [direct worker](../crates/gaga-app/src/s3/jobs/worker/direct.rs) and
+[CLI](../README.md#resume-direct-packing-to-s3) support
+`gaga pack --resumable -o s3://bucket/key.gga`.
+
+- [x] Share frozen inventory traversal and index rebuilding between local
+  and remote packing. Keep the v1 archive and index format unchanged.
+- [x] Journal completed entries, incomplete part checksums, interrupted
+  entry or index prefixes, and multipart receipts independently. Keep a
+  single part on disk. Stop if a confirmed remote part is lost or changed.
+- [x] Exercise Store and Zstandard replay, interruption inside the embedded
+  index, source changes, damaged local data and a failed journal transaction
+  in [the Application API tests](../crates/gaga-app/tests/upload.rs).
+- [x] Kill a worker after the loopback endpoint accepts a part. Restart
+  with a different test signing key and verify the published pair in
+  [the CLI tests](../crates/gaga-cli/tests/upload.rs).
+
 ## Remaining integration work
 
-The cross-cutting checklist below covers all job types, including direct
-packing to S3. The first two increments can be used separately today.
-
-- [ ] Combine packing checkpoints with multipart receipts for direct S3
-  output. Recover a missing final index from the staging key alone.
-- [ ] Exercise credential rotation and real disk exhaustion during resume.
-  Current tests inject a damaged spool and use fresh clients on loopback.
+- [ ] Recover a missing final index from the staging key alone.
+- [ ] Exercise real filesystem exhaustion and an expired session or a
+  rotating machine role. Current tests inject a journal failure and
+  switch test credentials between processes on loopback.
 
 ## Application API
 
-- [ ] Expose job creation, listing, status, progress subscription, pause,
+- [x] Expose job creation, listing, status, progress subscription, pause,
   resume, and cancellation from `gaga-app`. Use durable job IDs so another
   process can reopen a job after the originating client exits.
 - [ ] Define allowed transitions, repeat requests, and terminal outcomes
   once. Distinguish dropping a listener, pausing work, and discarding a
   job. Expose a stable error for an operation that cannot be resumed.
   Keep replay logic and journal storage outside `gaga-core`.
-- [ ] Have the CLI map Ctrl+C to pause for resumable jobs. Keep explicit
+- [x] Have the CLI map Ctrl+C to pause for resumable jobs. Keep explicit
   cancellation separate. Headless callers invoke the same methods directly.
 
 ## Persist progress
 
-- [ ] Give each job a private working directory and a single-writer lock.
+- [x] Give each job a private working directory and a single-writer lock.
   Use a versioned SQLite journal separate from the rebuildable search
   catalog. Store the input inventory, UUID, output identity, profile
   reference, encoder settings, multipart upload ID, part receipts, and
   paths to durable spool files. Exclude credentials.
-- [ ] Track the writer position and upload receipts independently. Parts can
-  finish out of order and one file can span multiple parts. Record verified
-  file boundaries, input checksums for replay, archive byte positions, index
-  spool lengths, and the last contiguous confirmed output range.
-- [ ] Flush spool bytes before committing a checkpoint that references them.
+- [x] Track the writer position and upload receipts independently. Record
+  verified file boundaries, emitted prefix checksums, archive byte positions
+  and the contiguous confirmed output range. Rebuild index spools on
+  restart from complete entries. The current uploader sends one part at
+  a time and a file can span multiple parts.
+- [x] Flush spool bytes before committing a checkpoint that references them.
   Keep the exact bytes of unacknowledged parts. Commit receipts before
   releasing part files. Apply backpressure when the spool budget is full.
-  On local restart verify and truncate the incomplete output and index to a
-  consistent checkpoint. Never append to an already published archive.
+  On local restart verify and truncate the incomplete output and rebuild
+  the index at the checkpoint. Never append to an already published archive.
 
 ## Recover safely
 
@@ -94,7 +110,7 @@ packing to S3. The first two increments can be used separately today.
   lost, resend the exact buffered part with its original number and persist
   the returned ETag. Use the journal for completion, as recommended in the
   [multipart guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html).
-- [ ] Freeze the initial file list. Ignore later additions. Preserve completed
+- [x] Freeze the initial file list. Ignore later additions. Preserve completed
   files already represented by durable data. Pause on missing or changed
   pending inputs. For an interrupted file, re-read and verify the prefix
   needed to rebuild hashing and compression state. For Zstandard, replay

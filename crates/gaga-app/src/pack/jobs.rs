@@ -1,6 +1,7 @@
 //! Persistent local packing. The inventory never changes. Only the
 //! checkpoint journal and private output are mutable while writing.
 mod output;
+pub(crate) mod stream;
 
 use super::{PreparedPack, Snapshot, changed, choose, relative, snapshot};
 use crate::job::{is_running, lock, sql, sync_dir, valid_id};
@@ -70,6 +71,27 @@ fn damaged() -> Error {
     )
 }
 
+pub(crate) fn job_source(root: &Path, path: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(io_error("resolve source"))?;
+    // Joining "." can reintroduce a trailing "/." after validation.
+    // Keep the directory itself as the final component for O_NOFOLLOW.
+    let source: PathBuf = cwd
+        .join(super::checked_source(path)?)
+        .components()
+        .collect();
+    if root.starts_with(
+        source
+            .canonicalize()
+            .map_err(io_error("resolve source path"))?,
+    ) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "choose a job store outside the source tree",
+        ));
+    }
+    Ok(source)
+}
+
 impl PackJobs {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
@@ -86,8 +108,7 @@ impl PackJobs {
     pub fn create_pack(&self, opts: &PackOptions, ctx: &OperationContext<'_>) -> Result<String> {
         ctx.cancellation.check()?;
         let mut options = opts.clone();
-        let cwd = std::env::current_dir().map_err(io_error("resolve source"))?;
-        options.source = cwd.join(super::checked_source(&opts.source)?);
+        options.source = job_source(&self.root, &opts.source)?;
         options.destination = parent(&opts.destination)
             .canonicalize()
             .map_err(io_error("resolve archive directory"))?
@@ -97,16 +118,6 @@ impl PackJobs {
                     .ok_or_else(|| Error::new(ErrorKind::Unsupported, "expected archive name"))?,
             );
         super::check_destination(&options)?;
-        let source = options
-            .source
-            .canonicalize()
-            .map_err(io_error("resolve source path"))?;
-        if self.root.starts_with(&source) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "choose a job store outside the source tree",
-            ));
-        }
         let dir = tempfile::Builder::new()
             .prefix(".gaga-pack-p-")
             .rand_bytes(20)
@@ -158,14 +169,10 @@ impl PackJobs {
                 durable INTEGER DEFAULT 0, digest BLOB, boundary INTEGER DEFAULT 32,
                 input INTEGER DEFAULT 0, entries INTEGER DEFAULT 0,
                 archive_size INTEGER DEFAULT 0, index_size INTEGER DEFAULT 0
-             );
-             CREATE TABLE done(
-                path TEXT PRIMARY KEY COLLATE BINARY, directory INTEGER, mode INTEGER,
-                modified INTEGER, zstd INTEGER, offset INTEGER, stored INTEGER,
-                original INTEGER, digest BLOB
-             ) WITHOUT ROWID;",
+             );",
         )
         .map_err(sql)?;
+        stream::create_entries(&tx)?;
         tx.execute(
             "INSERT INTO job(source,directory,destination,work,sidecar,compression,
                              uuid,total,root_limit,level,version)

@@ -97,6 +97,7 @@ fn job_control_works_with_a_library_job_and_no_profile() {
     assert!(!root.join("out.ggi").exists());
 }
 
+#[cfg(not(feature = "s3"))]
 #[test]
 fn resumable_pack_rejects_s3_before_accessing_aws() {
     let tmp = tempfile::tempdir().unwrap();
