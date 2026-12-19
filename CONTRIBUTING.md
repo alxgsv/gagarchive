@@ -183,3 +183,8 @@ bytes and verify the complete archive. See the [streaming measurements](plan/03-
 
 Change the generator before updating vectors. Run it without `--check`
 to regenerate the files and review the manifest and binary changes together.
+
+## License of contributions
+
+By submitting a contribution, you agree to license it under the same
+[BSD Zero Clause License](LICENSE) as the rest of the project.

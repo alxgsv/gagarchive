@@ -3,6 +3,7 @@ name = "gaga-desktop"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "0BSD"
 publish = false
 
 # Keep the native windowing stack out of headless builds.

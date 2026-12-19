@@ -896,3 +896,9 @@ upload requests.
 
 This estimate uses decimal units and one PUT per object. It ignores
 compression, index overhead, multipart uploads, storage, and retrieval fees.
+
+## License
+
+Gagarchive is available under the [BSD Zero Clause License](LICENSE) (0BSD).
+You can use, change, sell and redistribute it for any purpose, with no
+attribution required. Third-party dependencies keep their own licenses.
