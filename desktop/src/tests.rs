@@ -463,6 +463,130 @@ fn creation_options_apply_compression_and_external_index(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn resumable_option_creates_a_completed_pack_job(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("resumable.gga");
+    let jobs_dir = root.path().join("jobs");
+    let ui = Fixture::new(cx);
+    let target_jobs = jobs_dir.clone();
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| view.jobs_dir = Some(target_jobs));
+    });
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.click("resumable", cx);
+        assert!(ui.view.read(cx).create_options.as_ref().unwrap().resumable);
+        w.click("create-destination", cx);
+    });
+    cx.simulate_new_path_selection(|_| Some(destination.clone()));
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    let store = PackJobs::new(&jobs_dir).unwrap();
+    let jobs = store.list().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].phase, JobPhase::Completed);
+    assert_eq!(jobs[0].destination, destination.canonicalize().unwrap());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "resumable.gga");
+        assert_eq!(view.page.rows[0].path, "note.txt");
+        assert!(view.notice.as_ref().unwrap().contains("Created"));
+    });
+}
+
+#[gpui_kit::test]
+fn resumable_creation_requires_a_job_store(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| view.jobs_dir = None);
+    });
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.click("resumable", cx);
+        assert!(!ui.view.read(cx).create_options.as_ref().unwrap().resumable);
+    });
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.create_options.as_mut().unwrap().resumable = true;
+        });
+    });
+    ui.update(cx, |w, cx| w.click("create-destination", cx));
+    assert!(!cx.did_prompt_for_new_path());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(
+            view.create_options
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("GAGA_JOBS_DIR")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn cancelling_resumable_creation_before_job_reports_it(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("cancelled.gga");
+    let jobs_dir = root.path().join("jobs");
+    let ui = Fixture::new(cx);
+    let target_jobs = jobs_dir.clone();
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| view.jobs_dir = Some(target_jobs));
+    });
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            let mut options = CreateOptions::new(source.clone());
+            options.resumable = true;
+            view.run(Request::Create { options }, destination.clone(), w, cx);
+        });
+        w.press("escape", cx);
+    });
+    assert!(!destination.exists());
+    assert!(PackJobs::new(&jobs_dir).unwrap().list().unwrap().is_empty());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(
+            view.notice
+                .as_ref()
+                .unwrap()
+                .contains("before a resumable job was created")
+        );
+    });
+}
+
+#[test]
+fn create_job_error_notice_avoids_double_period() {
+    let notice = super::create_job_error_notice(
+        "archive.gga",
+        "p-0123456789abcdefghij",
+        "The source changed.",
+    );
+    assert!(notice.ends_with("remains in Jobs."));
+    assert!(!notice.contains(".."));
+}
+
+#[gpui_kit::test]
 fn zstandard_option_compresses_entries(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
@@ -759,7 +883,7 @@ fn jobs_panel_cancels_an_idle_job(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn jobs_panel_pauses_a_running_job(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
-    let (store, id, _) = seed_pack_job(root.path());
+    let (store, id, destination) = seed_pack_job(root.path());
     let lock_path = root
         .path()
         .join("jobs")
@@ -789,6 +913,20 @@ fn jobs_panel_pauses_a_running_job(cx: &mut TestAppContext) {
     });
     assert!(store.status(&id).unwrap().pause_requested);
     drop(worker);
+    ui.update(cx, |w, cx| w.click("jobs-refresh", cx));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        {
+            let view = ui.view.read(cx);
+            let panel = view.jobs.as_ref().unwrap();
+            assert!(!panel.jobs[0].running);
+            assert!(panel.jobs[0].pause_requested);
+        }
+        w.click(format!("job-resume-{id}"), cx);
+    });
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    assert_eq!(store.status(&id).unwrap().phase, JobPhase::Completed);
 }
 
 #[gpui_kit::test]

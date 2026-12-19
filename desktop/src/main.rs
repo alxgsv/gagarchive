@@ -28,6 +28,7 @@ struct CreateOptions {
     source: PathBuf,
     compression: Compression,
     external_index: bool,
+    resumable: bool,
     error: Option<String>,
 }
 
@@ -37,6 +38,7 @@ impl CreateOptions {
             source,
             compression: Compression::Auto,
             external_index: false,
+            resumable: false,
             error: None,
         }
     }
@@ -90,6 +92,11 @@ fn same_job(left: &PackJobStatus, right: &PackJobStatus) -> bool {
         && left.destination == right.destination
 }
 
+fn create_job_error_notice(name: &str, job_id: &str, reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    format!("Archive creation for {name} stopped: {reason}. Job {job_id} remains in Jobs.")
+}
+
 fn same_jobs(left: &[PackJobStatus], right: &[PackJobStatus]) -> bool {
     left.len() == right.len()
         && left
@@ -136,6 +143,16 @@ enum Outcome {
         destination: PathBuf,
         report: PackReport,
         browser: gaga_app::Result<Arc<Browser>>,
+    },
+    CreatePaused {
+        destination: PathBuf,
+        job_id: String,
+    },
+    CreateStoppedBeforeJob,
+    CreateJobError {
+        destination: PathBuf,
+        job_id: String,
+        error: gaga_app::Error,
     },
 }
 
@@ -184,6 +201,8 @@ enum Busy {
         token: CancellationToken,
         progress: OperationProgress,
         show_bytes: bool,
+        job_id: Option<String>,
+        pause_requested: bool,
     },
 }
 
@@ -371,6 +390,18 @@ impl Desktop {
 
     fn start_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
+            return;
+        }
+        if self.jobs_dir.is_none()
+            && self
+                .create_options
+                .as_ref()
+                .is_some_and(|options| options.resumable)
+        {
+            if let Some(options) = &mut self.create_options {
+                options.error = Some("Set GAGA_JOBS_DIR to use resumable packing.".into());
+            }
+            cx.notify();
             return;
         }
         if let Some(options) = &mut self.create_options {
@@ -677,6 +708,51 @@ impl Desktop {
         .detach();
     }
 
+    fn pause_or_cancel(&mut self, cx: &mut Context<Self>) {
+        let (token, job_id, pause_requested) = match &self.busy {
+            Some(Busy::Running {
+                token,
+                job_id,
+                pause_requested,
+                ..
+            }) => (token.clone(), job_id.clone(), *pause_requested),
+            _ => return,
+        };
+        if pause_requested || token.check().is_err() {
+            return;
+        }
+        if let Some(job_id) = job_id {
+            if let Some(Busy::Running {
+                pause_requested, ..
+            }) = &mut self.busy
+            {
+                *pause_requested = true;
+            }
+            cx.notify();
+            let dir = self.jobs_dir.clone();
+            let task = cx.background_spawn(async move { jobs_store(dir)?.pause(&job_id) });
+            cx.spawn(async move |view, cx| {
+                let result = task.await;
+                if let Err(error) = result {
+                    let _ = view.update(cx, |this, cx| {
+                        if let Some(Busy::Running {
+                            pause_requested, ..
+                        }) = &mut this.busy
+                        {
+                            *pause_requested = false;
+                        }
+                        this.notice = Some(errors::explain(error));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else {
+            token.cancel();
+            cx.notify();
+        }
+    }
+
     fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
@@ -713,63 +789,25 @@ impl Desktop {
         self.create_options = None;
         let progress = Arc::new(Mutex::new(OperationProgress::default()));
         let done = Arc::new(AtomicBool::new(false));
-        self.busy = Some(Busy::Running {
-            label: match request {
+        let resumable_create = matches!(&request, Request::Create { options } if options.resumable);
+        let label = if resumable_create {
+            "Preparing archive…"
+        } else {
+            match &request {
                 Request::Open => "Reading index…",
                 Request::Extract { .. } => "Extracting…",
                 Request::Create { .. } => "Creating archive…",
-            },
+            }
+        };
+        self.busy = Some(Busy::Running {
+            label,
             token: token.clone(),
             progress: OperationProgress::default(),
             show_bytes: !matches!(&request, Request::Open),
+            job_id: None,
+            pause_requested: false,
         });
         cx.notify();
-        let progress_reporter = Arc::clone(&progress);
-        let task = cx.background_spawn(async move {
-            let mut report = move |value: OperationProgress| {
-                if let Ok(mut stored) = progress_reporter.lock() {
-                    *stored = value;
-                }
-            };
-            let ctx = &mut OperationContext {
-                cancellation: token,
-                on_progress: &mut report,
-            };
-            match request {
-                Request::Open => Browser::open(path, ctx).map(|b| Outcome::Opened(Arc::new(b))),
-                Request::Extract { browser, row } => {
-                    browser
-                        .extract(row.id, &path, ctx)
-                        .map(|_| Outcome::Extracted {
-                            directory: row.directory,
-                        })
-                }
-                Request::Create { options } => {
-                    let CreateOptions {
-                        source,
-                        compression,
-                        external_index,
-                        error: _,
-                    } = options;
-                    let mut options = PackOptions::new(source, &path);
-                    options.compression = compression;
-                    options.create_external_index = external_index;
-                    let open_token = ctx.cancellation.clone();
-                    let report = gaga_app::pack(&options, ctx)?;
-                    let mut ignore = |_| {};
-                    let mut open_ctx = OperationContext {
-                        cancellation: open_token,
-                        on_progress: &mut ignore,
-                    };
-                    let browser = Browser::open(path.clone(), &mut open_ctx).map(Arc::new);
-                    Ok(Outcome::Created {
-                        destination: path,
-                        report,
-                        browser,
-                    })
-                }
-            }
-        });
         let poll_progress = Arc::clone(&progress);
         let poll_done = Arc::clone(&done);
         cx.spawn_in(window, async move |view, cx| {
@@ -798,8 +836,188 @@ impl Desktop {
             }
         })
         .detach();
+        let jobs_dir = self.jobs_dir.clone();
         cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
+            let result: gaga_app::Result<Outcome> = match request {
+                Request::Open => {
+                    let task_token = token.clone();
+                    let task_progress = Arc::clone(&progress);
+                    let task = cx.background_spawn(async move {
+                        let mut report = move |value: OperationProgress| {
+                            if let Ok(mut stored) = task_progress.lock() {
+                                *stored = value;
+                            }
+                        };
+                        let ctx = &mut OperationContext {
+                            cancellation: task_token,
+                            on_progress: &mut report,
+                        };
+                        Browser::open(path, ctx).map(|browser| Outcome::Opened(Arc::new(browser)))
+                    });
+                    task.await
+                }
+                Request::Extract { browser, row } => {
+                    let task_token = token.clone();
+                    let task_progress = Arc::clone(&progress);
+                    let task = cx.background_spawn(async move {
+                        let mut report = move |value: OperationProgress| {
+                            if let Ok(mut stored) = task_progress.lock() {
+                                *stored = value;
+                            }
+                        };
+                        let ctx = &mut OperationContext {
+                            cancellation: task_token,
+                            on_progress: &mut report,
+                        };
+                        browser
+                            .extract(row.id, &path, ctx)
+                            .map(|_| Outcome::Extracted {
+                                directory: row.directory,
+                            })
+                    });
+                    task.await
+                }
+                Request::Create { options } if options.resumable => {
+                    let CreateOptions {
+                        source,
+                        compression,
+                        external_index,
+                        resumable: _,
+                        error: _,
+                    } = options;
+                    let mut pack = PackOptions::new(source, &path);
+                    pack.compression = compression;
+                    pack.create_external_index = external_index;
+                    let create_token = token.clone();
+                    let create_progress = Arc::clone(&progress);
+                    let create_dir = jobs_dir.clone();
+                    let created = cx
+                        .background_spawn(async move {
+                            let store = jobs_store(create_dir)?;
+                            let mut report = move |value: OperationProgress| {
+                                if let Ok(mut stored) = create_progress.lock() {
+                                    *stored = value;
+                                }
+                            };
+                            let ctx = &mut OperationContext {
+                                cancellation: create_token,
+                                on_progress: &mut report,
+                            };
+                            store.create_pack(&pack, ctx)
+                        })
+                        .await;
+                    match created {
+                        Ok(job_id) => {
+                            let active_id = job_id.clone();
+                            let _ = view.update_in(cx, |this, _, cx| {
+                                if let Some(Busy::Running {
+                                    label,
+                                    job_id: active,
+                                    ..
+                                }) = &mut this.busy
+                                {
+                                    *label = "Creating archive…";
+                                    *active = Some(active_id);
+                                    cx.notify();
+                                }
+                            });
+                            let resume_token = token.clone();
+                            let resume_progress = Arc::clone(&progress);
+                            let resume_dir = jobs_dir.clone();
+                            let resume_id = job_id.clone();
+                            let resumed = cx
+                                .background_spawn(async move {
+                                    let store = jobs_store(resume_dir)?;
+                                    let mut report = move |value: OperationProgress| {
+                                        if let Ok(mut stored) = resume_progress.lock() {
+                                            *stored = value;
+                                        }
+                                    };
+                                    let ctx = &mut OperationContext {
+                                        cancellation: resume_token,
+                                        on_progress: &mut report,
+                                    };
+                                    store.resume(&resume_id, ctx)
+                                })
+                                .await;
+                            match resumed {
+                                Ok(report) => {
+                                    let mut ignore = |_| {};
+                                    let mut open_ctx = OperationContext {
+                                        cancellation: token.clone(),
+                                        on_progress: &mut ignore,
+                                    };
+                                    let browser =
+                                        Browser::open(path.clone(), &mut open_ctx).map(Arc::new);
+                                    Ok(Outcome::Created {
+                                        destination: path,
+                                        report,
+                                        browser,
+                                    })
+                                }
+                                Err(error)
+                                    if error.operation() == "packing paused"
+                                        || (error.kind() == gaga_app::ErrorKind::Cancelled
+                                            && gaga_app::JobFailure::from_error(&error).is_none()) =>
+                                {
+                                    Ok(Outcome::CreatePaused { destination: path, job_id })
+                                }
+                                Err(error) => Ok(Outcome::CreateJobError {
+                                    destination: path,
+                                    job_id,
+                                    error,
+                                }),
+                            }
+                        }
+                        Err(error)
+                            if error.kind() == gaga_app::ErrorKind::Cancelled
+                                && gaga_app::JobFailure::from_error(&error).is_none() =>
+                        {
+                            Ok(Outcome::CreateStoppedBeforeJob)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Request::Create { options } => {
+                    let CreateOptions {
+                        source,
+                        compression,
+                        external_index,
+                        resumable: _,
+                        error: _,
+                    } = options;
+                    let mut pack = PackOptions::new(source, &path);
+                    pack.compression = compression;
+                    pack.create_external_index = external_index;
+                    let task_token = token.clone();
+                    let task_progress = Arc::clone(&progress);
+                    let task = cx.background_spawn(async move {
+                        let mut report = move |value: OperationProgress| {
+                            if let Ok(mut stored) = task_progress.lock() {
+                                *stored = value;
+                            }
+                        };
+                        let ctx = &mut OperationContext {
+                            cancellation: task_token,
+                            on_progress: &mut report,
+                        };
+                        let open_token = ctx.cancellation.clone();
+                        let report = gaga_app::pack(&pack, ctx)?;
+                        let mut ignore = |_| {};
+                        let mut open_ctx = OperationContext {
+                            cancellation: open_token,
+                            on_progress: &mut ignore,
+                        };
+                        let browser = Browser::open(path.clone(), &mut open_ctx).map(Arc::new);
+                        Ok(Outcome::Created {
+                            destination: path,
+                            report,
+                            browser,
+                        })
+                    });
+                    task.await
+                }
+            };
             done.store(true, Ordering::Relaxed);
             let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = None;
@@ -868,6 +1086,34 @@ impl Desktop {
                         }
                         this.notice = Some(notice);
                     }
+                    Ok(Outcome::CreatePaused {
+                        destination,
+                        job_id,
+                    }) => {
+                        let name = destination.file_name().unwrap_or_default().to_string_lossy();
+                        let shortcut = if cfg!(target_os = "macos") {
+                            "⌘J"
+                        } else {
+                            "Ctrl+J"
+                        };
+                        this.notice = Some(format!(
+                            "Archive creation for {name} stopped. Continue job {job_id} from Jobs ({shortcut})."
+                        ));
+                    }
+                    Ok(Outcome::CreateStoppedBeforeJob) => {
+                        this.notice = Some(
+                            "Archive creation stopped before a resumable job was created.".into(),
+                        );
+                    }
+                    Ok(Outcome::CreateJobError {
+                        destination,
+                        job_id,
+                        error,
+                    }) => {
+                        let name = destination.file_name().unwrap_or_default().to_string_lossy();
+                        let reason = errors::explain(error);
+                        this.notice = Some(create_job_error_notice(&name, &job_id, &reason));
+                    }
                     Err(error) => {
                         this.notice = Some(errors::explain(error));
                     }
@@ -881,11 +1127,8 @@ impl Desktop {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if self.busy.is_some() {
-            if key.key == "escape"
-                && let Some(Busy::Running { token, .. }) = &self.busy
-            {
-                token.cancel();
-                cx.notify();
+            if key.key == "escape" {
+                self.pause_or_cancel(cx);
             }
             window.prevent_default();
             cx.stop_propagation();

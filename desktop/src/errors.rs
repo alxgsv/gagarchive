@@ -48,6 +48,14 @@ pub fn explain(e: Error) -> String {
         ErrorKind::Unsupported if e.operation() == "set GAGA_JOBS_DIR for persistent jobs" => {
             return "Set GAGA_JOBS_DIR to use persistent jobs.".into();
         }
+        ErrorKind::Unsupported if e.operation() == "choose a job store outside the source tree" => {
+            return "Choose a job store outside the source tree with GAGA_JOBS_DIR, or turn off Resumable.".into();
+        }
+        ErrorKind::Unsupported
+            if e.operation() == "resume with the recorded Zstandard version" =>
+        {
+            return "This job requires the recorded Zstandard version to resume.".into();
+        }
         ErrorKind::Cancelled if e.operation() == "packing paused" => "Packing paused.",
         ErrorKind::Malformed | ErrorKind::Integrity => {
             "Could not verify this file. Check the archive and its matching index."
@@ -137,6 +145,20 @@ mod tests {
         assert!(!explain(input_limit).contains("command-line"));
         let journal = Error::new(ErrorKind::ResourceLimit, "access job journal");
         assert!(explain(journal).contains("disk space"));
+        assert!(
+            explain(Error::new(
+                ErrorKind::Unsupported,
+                "choose a job store outside the source tree"
+            ))
+            .contains("GAGA_JOBS_DIR")
+        );
+        assert!(
+            explain(Error::new(
+                ErrorKind::Unsupported,
+                "resume with the recorded Zstandard version"
+            ))
+            .contains("recorded Zstandard version")
+        );
     }
 
     #[test]

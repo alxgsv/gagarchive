@@ -24,10 +24,12 @@ return later to browse or recover a file without using the terminal.
   listing synchronously and keep focus in the input during IME composition.
   Exercise the window with [GPUI regression tests](../desktop/src/tests.rs).
 - [x] Create a local archive from a folder or file through **New Archive…**
-  or by dropping a folder. Choose compression and an optional external
-  index, choose the destination in a native picker, show live entry and
-  byte progress while packing on a background task, support cancellation,
-  and open the finished archive in the browser.
+  or by dropping a folder. Choose compression, an optional external index
+  and resumable packing, choose the destination in a native picker, show
+  live entry and byte progress while packing on a background task, support
+  cancellation, and open the finished archive in the browser. Resumable
+  creation uses `PackJobs`, so pausing leaves a job that can be resumed
+  from the Jobs panel.
 - [x] List local `PackJobs` from the shared CLI job store in a Jobs panel.
   Show phase, running state and durable progress; pause, resume and cancel
   jobs; refresh while workers run.

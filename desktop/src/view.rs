@@ -178,6 +178,7 @@ impl Desktop {
         };
         let theme = cx.theme();
         let busy = self.busy.is_some();
+        let job_store_available = self.jobs_dir.is_some();
         let source_name = options
             .source
             .file_name()
@@ -204,7 +205,10 @@ impl Desktop {
             .justify_center()
             .child(
                 v_flex()
+                    .id("creation-panel")
                     .w(px(380.))
+                    .max_h(px(440.))
+                    .overflow_y_scroll()
                     .p_5()
                     .gap_4()
                     .rounded_lg()
@@ -299,6 +303,45 @@ impl Desktop {
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
                                     .child(index_hint),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("resumable")
+                                    .secondary()
+                                    .small()
+                                    .rounded(px(6.))
+                                    .selected(options.resumable)
+                                    .disabled(busy || !job_store_available)
+                                    .label(if !job_store_available {
+                                        "Resumable: unavailable"
+                                    } else if options.resumable {
+                                        "Resumable: on"
+                                    } else {
+                                        "Resumable: off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.jobs_dir.is_some()
+                                            && let Some(options) = &mut this.create_options
+                                        {
+                                            options.resumable = !options.resumable;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(if !job_store_available {
+                                        "Set GAGA_JOBS_DIR to use resumable packing."
+                                    } else if options.resumable {
+                                        "Checkpoints each entry in the shared job store so you can pause and resume from Jobs."
+                                    } else {
+                                        "Writes the archive in a temporary location and publishes it when finished."
+                                    }),
                             ),
                     )
                     .child(
@@ -414,11 +457,22 @@ impl Desktop {
                             ),
                     )
                     .child(
-                        div()
+                        v_flex()
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{phase} · {status}")),
+                            .items_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(job.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{phase} · {status}")),
+                            ),
                     ),
             )
             .child(div().text_size(px(12.)).child(progress))
@@ -538,7 +592,7 @@ impl Desktop {
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .child(
-                                                "Local resumable packing jobs in the shared CLI job store.",
+                                                "Local resumable packing jobs in the shared CLI and desktop job store.",
                                             ),
                                     ),
                             )
@@ -1083,13 +1137,27 @@ impl Render for Desktop {
             token,
             progress,
             show_bytes,
+            job_id,
+            pause_requested,
         }) = &self.busy
         {
             // The rendered action owns the token of this operation only.
-            let token = token.clone();
             let cancelled = token.check().is_err();
+            let pause_requested = *pause_requested;
+            let pausing = job_id.is_some();
             let progress = *progress;
             let show_bytes = *show_bytes;
+            let status = if pause_requested {
+                "Pausing…"
+            } else if cancelled {
+                if pausing {
+                    "Stopping…"
+                } else {
+                    "Cancelling…"
+                }
+            } else {
+                *label
+            };
             let noun = if progress.completed_entries == 1 {
                 "entry"
             } else {
@@ -1126,23 +1194,19 @@ impl Render for Desktop {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(if cancelled { "Cancelling…" } else { *label })
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(stats),
-                                            ),
+                                        v_flex().gap_1().child(status).child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(stats),
+                                        ),
                                     )
                                     .child(
                                         Button::new("cancel")
-                                            .label("Cancel")
-                                            .disabled(cancelled)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                token.cancel();
-                                                cx.notify();
+                                            .label(if pausing { "Pause" } else { "Cancel" })
+                                            .disabled(cancelled || pause_requested)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pause_or_cancel(cx);
                                             })),
                                     ),
                             ),

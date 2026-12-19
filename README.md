@@ -36,15 +36,18 @@ pair and a standalone index. Matching checks the archive identity and
 footer. File contents are verified during extraction.
 
 Use **⌘N** or **New Archive…** to archive a folder or file. Choose the
-source, review compression (**Auto**, **Store** or **Zstandard**) and the
-optional external `.ggi` index, then choose a destination; the app adds the
-`.gga` extension when it is missing, shows live entry and byte progress,
-and opens the result when it finishes. Dropping a folder also starts this
-flow. Use **⌘O** or **Open…** to browse an existing archive or index.
+source, review compression (**Auto**, **Store** or **Zstandard**), the
+optional external `.ggi` index and **Resumable**, then choose a destination;
+the app adds the `.gga` extension when it is missing, shows live entry and
+byte progress, and opens the result when it finishes. Resumable creation
+writes checkpoints to the shared job store, so pausing keeps the job in
+**Jobs**. Dropping a folder also starts this flow. Use **⌘O** or **Open…**
+to browse an existing archive or index.
 
 Use **⌘J** or **Jobs…** to inspect local resumable packing jobs from the
-shared CLI job store. The panel lists phase, running state and durable
-progress and lets you pause running jobs, or resume or cancel idle jobs.
+shared CLI and desktop job store. The panel lists phase, running state and
+durable progress and lets you pause running jobs, or resume or cancel idle
+jobs.
 
 Use **⌘F** to filter by a substring of the full path, then **↓** or
 **Enter** to focus the results. Use the arrow keys to select a file or
@@ -57,8 +60,8 @@ files. After cancellation or failure, previously extracted files remain.
 
 This preview keeps one listing in memory, up to 100,000 entries and
 16 MiB of UTF-8 path names. It needs no catalog, CLI installation or AWS
-credentials. Use the [CLI](#local-cli) for larger listings, globs, creating
-resumable jobs and S3 operations.
+credentials. Use the [CLI](#local-cli) for larger listings, globs, direct
+S3 packing and restore operations.
 
 ## Writing an archive in Rust
 
