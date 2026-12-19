@@ -4,6 +4,9 @@
 a complete native workflow. A browser can browse remote archives and read
 a single file without downloading the entire object.
 
+**Delivery.** Follow the [post-release sequence](01-workspace.md#after-the-first-release).
+Keep cross-archive search optional for consumers of the bindings.
+
 ## Format API
 
 **Depends on** [02](02-reader.md) and [03](03-writer.md). Remote reads

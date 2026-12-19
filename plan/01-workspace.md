@@ -38,8 +38,11 @@ errors, and lifetimes. Shared behavior lives in the two libraries.
 
 ## Delivery order
 
-Each file describes one implementation step. The numbers give a suggested
-order. The dependencies in each step identify work that can start earlier.
+Step numbers are stable identifiers. The tables give the delivery order.
+The first release ships the Rust libraries and CLI. It supports recovery
+from an archive URI and optional index with no local search catalog.
+
+### First release
 
 | Step | Result |
 | --- | --- |
@@ -52,12 +55,19 @@ order. The dependencies in each step identify work that can start earlier.
 | [07](07-direct-s3.md) | Pack straight to S3 and publish the external index |
 | [08](08-resumability.md) | Resume interrupted local and S3 jobs |
 | [09](09-restore.md) | Restore an S3 archive and select files with paths or globs |
-| [10](10-catalog.md) | Search across sources using a rebuildable local catalog |
-| [11](11-onboarding.md) | Set up a personal archive with a guide or a wizard |
-| [12](12-desktop.md) | Run the same workflows in a desktop app |
+| [11](11-onboarding.md) | Set up a personal S3 archive using explicit bucket and prefix settings |
+| [15](15-release.md) | Qualify and ship `gaga`, `gaga-core` and `gaga-app` |
+
+### After the first release
+
+| Step | Result |
+| --- | --- |
+| [12](12-desktop.md) | Browse individual archives and indexes in a desktop app |
+| [10](10-catalog.md) | Add optional cross-archive search with a rebuildable local catalog |
 | [13](13-python.md) | Bind both APIs for Python |
 | [14](14-typescript.md) | Bind both APIs for Node.js and the reader for browsers |
-| [15](15-release.md) | Qualify and distribute compatible releases |
+
+Reuse the release checks in [15](15-release.md) for each later artifact.
 
 ## Work
 

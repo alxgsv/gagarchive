@@ -1,4 +1,4 @@
-# 15. Qualify the first releases
+# 15. Qualify the CLI and Rust libraries for the first release
 
 **Depends on** the steps for each artifact being shipped. The Rust Format
 API can be previewed after [03](03-writer.md). The local Application API and CLI
@@ -9,15 +9,19 @@ ship independently when their own checks pass.
 **Outcome.** A user can install a release and demonstrate recovery of their
 data. A library author can identify the exact format revision it implements.
 
+## First release
+
+Ship `gaga`, `gaga-core` and `gaga-app` after steps 01–09 and 11.
+Use explicit paths and S3 URIs throughout. Keep the desktop app, catalog,
+Python and TypeScript out of the first release criteria.
+
 ## Work
 
 - [ ] Build a small downstream Rust consumer against each public library.
   Test the format crate alone, local application features, and enabled
-  cloud and job features. Run the native bindings with no `gaga` binary
-  available. Verify the CLI and desktop depend only on public operations.
-- [ ] Document an operation matrix for Rust, CLI, desktop, Python, Node.js,
-  and browser releases. For each shipped command, link the corresponding
-  public Rust operation and test its successful result and error mapping.
+  cloud and job features. Verify the CLI depends only on public operations.
+- [ ] Document an operation matrix for Rust and the CLI. For each shipped
+  command, link the public Rust operation and test its result and errors.
   Record runtime-specific limits and optional adapters.
 - [ ] Run the [shared vectors](../tests/vectors/manifest.json) and cross-read
   outputs between available writers and readers. Include malformed inputs,
@@ -33,7 +37,7 @@ data. A library author can identify the exact format revision it implements.
   Document cost and cleanup ownership. Keep the default CI suite local.
 - [ ] Package the applicable binaries and libraries. Provide checksums,
   installation and upgrade instructions, and a compatibility matrix for
-  binary format, Rust APIs, CLI, job database, and binding versions. Track
+  binary format, Rust APIs, CLI and job database. Track
   API compatibility separately from the on-disk format version.
 - [ ] Review the draft specification against observed behavior. Record
   unresolved limits, migration paths, and support for interrupted jobs
@@ -41,7 +45,18 @@ data. A library author can identify the exact format revision it implements.
 
 ## Acceptance
 
-From a clean installation, a tester follows the published guide, verifies
-a recovered tree against the original, and rebuilds the catalog from the
-indexes. Publish the test conditions and distinguish simulated scale from
-live cloud results. A release does not claim an untested recovery path.
+From a clean installation, follow the published guide, discover a detached
+index by prefix, browse it offline and verify a recovered tree against the
+original. Repeat recovery with only the archive and its embedded index.
+Publish the test conditions and distinguish simulated scale from live
+cloud results. A release does not claim an untested recovery path.
+
+## Later releases
+
+- [ ] Verify the [desktop app](12-desktop.md) uses public APIs and runs
+  without a CLI installation or catalog.
+- [ ] When [cross-archive search](10-catalog.md) ships, delete and rebuild
+  its catalog from the indexes without losing saved locations or jobs.
+- [ ] Extend the operation and compatibility matrices for [Python](13-python.md),
+  [Node.js and browsers](14-typescript.md). Run native bindings without
+  the `gaga` binary and test browser-specific limits.

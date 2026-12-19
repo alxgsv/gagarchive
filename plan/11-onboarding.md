@@ -1,8 +1,14 @@
 # 11. Guide a personal user through AWS setup
 
-**Depends on** [06](06-aws-access.md), [09](09-restore.md), and
-[10](10-catalog.md). **Outcome.** A first-time user can set up an archive
-location without placing long-lived AWS keys in a shell profile.
+**Depends on** [06](06-aws-access.md), [07](07-direct-s3.md),
+[08](08-resumability.md) and [09](09-restore.md).
+
+**Outcome.** A first-time user can set up an archive location without
+placing long-lived AWS keys in a shell profile.
+
+**First release.** Use a bucket, prefix, region and optional AWS profile
+directly. Discover indexes with `gaga objects --indexes-only` and browse
+one with `gaga ls`. Setup requires no source registry or catalog.
 
 ## Work
 
@@ -36,5 +42,5 @@ Follow the guide from a clean local configuration through a small upload,
 offline listing, and verified retrieval. Test the wizard with a simulated
 account, including denied provisioning, an existing bucket, and cancellation.
 The same inputs produce the same plan through the library and the wizard.
-The preview makes no changes. A routine operator can use a configured source
+The preview makes no changes. A routine operator can use an existing bucket and prefix
 without permission to create or configure buckets.

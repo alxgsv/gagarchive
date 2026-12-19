@@ -3,6 +3,9 @@
 **Outcome.** A Python service can write an archive from generated data or
 run a resumable directory upload without launching `gaga`.
 
+**Delivery.** Follow the [post-release sequence](01-workspace.md#after-the-first-release).
+Keep cross-archive search optional for consumers of the bindings.
+
 ## Format API
 
 **Depends on** [02](02-reader.md) and [03](03-writer.md).

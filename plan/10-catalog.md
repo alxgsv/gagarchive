@@ -1,4 +1,9 @@
-# 10. Search named sources and offline catalogs
+# 10. Search across archives with an optional offline catalog
+
+**Scheduled after** the [first release](15-release.md) and the initial
+[desktop app](12-desktop.md). The catalog is a client-side optimization.
+Its absence must never block setup, upload, index browsing or recovery.
+Keep the archive format and job journals independent of catalog state.
 
 **Depends on** [04](04-local-cli.md), [06](06-aws-access.md), and
 [09](09-restore.md). **Outcome.** A user can find a file across years of
@@ -6,13 +11,12 @@ archives without remembering its bucket, archive name, or storage class.
 
 ## Work
 
-- [ ] Expose source registration, synchronization, and search through an
-  optional catalog service in `gaga-app`. Return paginated typed results
-  with the source, entry path, and pairing state. Keep the SQLite schema
-  private and the Format API independent of the catalog.
-- [ ] Define named sources for a local directory or S3 bucket and prefix.
-  Keep profile references and region with the source. Resolve a source
-  name to a destination before starting a job and pin that destination.
+- [ ] Accept explicit local directories and S3 prefixes. Reuse any saved
+  locations from [12](12-desktop.md). Keep user configuration outside
+  the disposable catalog and resolve each location before synchronization.
+- [ ] Expose synchronization and search through an optional service in
+  `gaga-app`. Return paginated typed results with the source, entry path
+  and pairing state. Keep the SQLite schema private.
 - [ ] Discover sibling pairs recursively. For S3, paginate the entire
   prefix and filter final extensions locally. Track missing, unchecked,
   mismatched, and available pairs separately. Ignore staging objects.
@@ -25,7 +29,7 @@ archives without remembering its bucket, archive name, or storage class.
   complete scan. Flag stale results during offline use.
 - [ ] Send the archive URI and version to restore planning and status.
   Keep selected paths for later extraction in literal mode. Deleting the
-  catalog must leave archives, external indexes and job journals intact.
+  catalog must leave saved locations, archives, indexes and jobs intact.
 
 ## Acceptance
 
