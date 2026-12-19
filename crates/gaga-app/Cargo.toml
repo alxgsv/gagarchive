@@ -14,3 +14,7 @@ rustix = { version = "1", features = ["fs"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+
+[features]
+http = ["dep:ureq"]

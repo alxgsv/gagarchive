@@ -89,10 +89,14 @@ pub(crate) async fn copy(
     let mut context = None;
     let mut remaining = entry.stored_size;
     let mut offset = entry.data_offset;
+    let mut stream = source.blocking_payload(offset..offset + remaining)?;
     while remaining != 0 {
         let size = remaining.min(CHUNK as u64) as usize;
         let bytes = &mut encoded[..size];
-        source.read_range(offset, bytes).await?;
+        match &mut stream {
+            Some(read) => read(bytes)?,
+            None => source.read_range(offset, bytes).await?,
+        }
         offset += size as u64;
         remaining -= size as u64;
         if entry.codec == Codec::Store {

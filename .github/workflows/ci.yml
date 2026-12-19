@@ -28,5 +28,6 @@ jobs:
       - run: cargo clippy --frozen --workspace --all-targets -- -D warnings
       - run: cargo build --frozen --workspace
       - run: cargo test --frozen --workspace
+      - run: cargo test --frozen --workspace --no-default-features
       - run: cargo run --frozen -p gaga-core --example read
       - run: cargo run --frozen -p gaga-core --example write

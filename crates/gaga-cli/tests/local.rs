@@ -142,3 +142,21 @@ fn local_cli_preserves_suffixes_and_reports_input_and_archive_errors_separately(
     gaga(root, &["extract", "broken.gga", "p/x"], 4);
     gaga(root, &["extract", "broken.gga", "p/y"], 3);
 }
+
+#[cfg(not(feature = "http"))]
+#[test]
+fn remote_index_requires_http_before_an_output_path() {
+    for extra in [vec![], vec!["-o", "out.ggi"]] {
+        let job = fixture::workspace();
+        let output = Command::new(env!("CARGO_BIN_EXE_gaga"))
+            .current_dir(job.path())
+            .args(["index", "https://example.invalid/a.gga"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(diagnostic.contains("HTTP support disabled"), "{diagnostic}");
+        assert_eq!(fs::read_dir(job.path()).unwrap().count(), 0);
+    }
+}

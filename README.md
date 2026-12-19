@@ -9,7 +9,8 @@ The [version 1 format specification](docs/format-v1.md) is a draft.
 The Rust [Format API](crates/gaga-core/src/lib.rs) can write archives, browse
 detached indexes, stream individual files, and verify a complete archive.
 The Rust [Application API](crates/gaga-app/src/lib.rs) and [gaga CLI](#local-cli)
-support local archives on Unix. S3 support is [planned](plan/).
+support local archives on Unix and [remote reads over HTTP(S)](#reading-over-http).
+Native S3 support is [planned](plan/06-aws-access.md).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust
@@ -178,6 +179,68 @@ Rust clients can call `gaga_app::pack`, `index`, `list`, `verify` and `extract`
 directly. Pass an `OperationContext` for progress and cancellation. The
 [local API test](crates/gaga-app/tests/local.rs) demonstrates the same
 round trip without a CLI process.
+
+## Reading over HTTP
+
+The default CLI accepts an HTTP(S) URL wherever `ls`, `extract`, `verify`
+or `index` expects an archive. These examples use shell variables for the two URLs.
+
+```sh
+# Browse the index while the archive is offline.
+gaga ls "$INDEX_URL" 2024
+
+# Read the embedded index and retrieve one file.
+gaga extract "$ARCHIVE_URL" 2024/birthday.jpg -o ./restored
+
+# Use an explicit external index and check the pairing before extraction.
+gaga extract "$ARCHIVE_URL" 2024/birthday.jpg --index-url "$INDEX_URL" -o ./other
+
+# Save a local copy of the embedded index.
+gaga index "$ARCHIVE_URL" -o ./photos.ggi
+```
+
+The CLI never guesses a sibling URL. Use the final object URL because
+redirects are disabled. A full `verify` reads all file data and can incur
+substantial transfer costs. Prefer HTTPS. Signed URLs can be visible in
+shell history or process arguments even when omitted from diagnostics.
+
+The server must return `206 Partial Content` with an exact `Content-Range`,
+an identity representation and a strong ETag. The first request asks for
+the last 64 bytes. Later requests send `If-Match`. A version change
+invalidates the source and returns exit code 8. Reopen it to read the
+new version. An HTTP 404 is a transport error (1). A missing path in
+a readable archive returns 3.
+
+### HTTP in Rust
+
+Enable the `http` feature of `gaga-app`. Pass an
+[`HttpSource`](crates/gaga-app/src/http.rs) directly to `gaga_core::Reader`,
+or pass it to `ArchiveOptions::http` for listing, verification or extraction.
+The [HTTP tests](crates/gaga-app/tests/http.rs) exercise both APIs.
+
+```rust
+use gaga_app::{ArchiveOptions, HttpSource, OperationContext};
+
+fn list_remote(url: &str) -> gaga_app::Result<()> {
+    let archive = ArchiveOptions::http(HttpSource::open(url)?, None);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    gaga_app::list(&archive, None, &mut ctx, |entry| {
+        println!("{}", entry.path);
+        Ok(())
+    })?;
+    Ok(())
+}
+```
+
+Clone the source to reuse its in-memory metadata cache across operations
+in one process. Each payload has its own response stream. A warm lookup
+can fetch just the requested file. Cache hits describe the pinned version
+and do not poll the server for changes. `HttpSource::open_with` accepts
+`HttpOptions` for suffix length, retries and timeouts. By default a transient
+failure before a response gets one retry, with 30-second connection,
+response-header and individual I/O timeouts. A truncated body fails the
+operation. A failed file never appears at its final extraction path.
 
 ## Storing archives in Amazon S3
 

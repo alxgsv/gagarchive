@@ -385,7 +385,7 @@ fn both_dangling_and_live_sibling_links_are_rejected() -> Result<()> {
     let job = fixture::workspace();
     let root = job.path();
     let mut options = ArchiveOptions::new(root.join("a.gga"));
-    fs::copy(vector("single.gga"), &options.source).unwrap();
+    fs::copy(vector("single.gga"), root.join("a.gga")).unwrap();
     let mut ignore = |_| {};
     let mut ctx = OperationContext::new(&mut ignore);
     verify(&options, &mut ctx)?;

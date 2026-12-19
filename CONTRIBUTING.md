@@ -48,6 +48,21 @@ The CLI tests invoke the compiled binary and compare its listing and
 error handling with the public API. The disk exhaustion test uses a
 SQLite page limit to trigger `SQLITE_FULL` without filling the host disk.
 
+## HTTP workflow tests
+
+The CLI enables HTTP by default. The application library opts in via
+`--features http`. Run the following tests with the dependency cache
+populated. They start loopback HTTP servers and require no external service.
+
+```sh
+cargo test --frozen -p gaga-app --features http --test http
+cargo test --frozen -p gaga-cli --test http
+cargo test --frozen --workspace --no-default-features
+```
+
+Use `cargo build --frozen -p gaga-cli --no-default-features` for a local-only
+binary. Keep transport and TLS dependencies outside `gaga-core`.
+
 ## Format tests
 
 Use `cargo test --frozen -p gaga-core` to exercise the

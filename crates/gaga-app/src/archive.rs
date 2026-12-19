@@ -1,7 +1,7 @@
 use crate::local::{io_errno, io_error, limit, parent, publish, require_free, sidecar_path};
 use crate::{
-    ArchiveOptions, CancellationToken, Entry, EntryKind, Error, ErrorKind, IndexReport,
-    OperationContext, Progress, ReadReport, Result,
+    ArchiveOptions, ArchiveSource, CancellationToken, Entry, EntryKind, Error, ErrorKind,
+    IndexReport, OperationContext, Progress, ReadReport, Result,
 };
 use gaga_core::{ByteSource, FileSource, ReadEntry, Reader};
 
@@ -10,10 +10,48 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 pub(crate) struct Source {
-    file: FileSource,
+    file: Box<dyn ByteSource>,
     token: CancellationToken,
 }
 impl Source {
+    #[cfg(feature = "http")]
+    fn remote(file: &crate::HttpSource, token: &CancellationToken) -> Self {
+        Self {
+            file: Box::new(file.clone()),
+            token: token.clone(),
+        }
+    }
+
+    fn primary(source: &ArchiveSource, token: &CancellationToken) -> Result<(Self, bool)> {
+        token.check()?;
+        match source {
+            ArchiveSource::Local(path) => {
+                let source = Self::open(path, token)?;
+                let mut magic = [0; 8];
+                if source.byte_len() >= 8 {
+                    source.read_exact_at(0, &mut magic)?;
+                }
+                Ok((source, &magic == b"GAGINDEX"))
+            }
+            #[cfg(feature = "http")]
+            ArchiveSource::Http { object, .. } => {
+                Ok((Self::remote(object, token), object.is_index()))
+            }
+        }
+    }
+
+    fn sibling(source: &ArchiveSource, token: &CancellationToken) -> Result<Option<Self>> {
+        match source {
+            ArchiveSource::Local(path) => match Self::open(&sidecar_path(path), token) {
+                Ok(index) => Ok(Some(index)),
+                Err(error) if io_errno(&error) == Some(rustix::io::Errno::NOENT) => Ok(None),
+                Err(error) => Err(error),
+            },
+            #[cfg(feature = "http")]
+            ArchiveSource::Http { index, .. } => Ok(index.as_ref().map(|s| Self::remote(s, token))),
+        }
+    }
+
     fn open(path: &Path, token: &CancellationToken) -> Result<Self> {
         token.check()?;
         let file = crate::local::open_input(path)?;
@@ -28,7 +66,7 @@ impl Source {
             ));
         }
         Ok(Self {
-            file: FileSource::new(file)?,
+            file: Box::new(FileSource::new(file)?),
             token: token.clone(),
         })
     }
@@ -40,6 +78,20 @@ impl ByteSource for Source {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
         self.token.check()?;
         self.file.read_exact_at(offset, buffer)
+    }
+    fn open_payload(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<gaga_core::PayloadStream>> {
+        self.token.check()?;
+        let Some(mut read) = self.file.open_payload(range)? else {
+            return Ok(None);
+        };
+        let token = self.token.clone();
+        Ok(Some(Box::new(move |buffer| {
+            token.check()?;
+            read(buffer)
+        })))
     }
 }
 
@@ -56,14 +108,21 @@ pub(crate) fn with_reader<T>(
     offline_allowed: bool,
     operation: impl FnOnce(&Reader<'_, Source>) -> Result<T>,
 ) -> Result<T> {
-    let source = Source::open(&options.source, token)?;
-    let sidecar;
+    let (source, detached) = Source::primary(&options.source, token)?;
     let limits = options.limits.read;
-    let mut magic = [0; 8];
-    if source.byte_len() >= 8 {
-        source.read_exact_at(0, &mut magic)?;
-    }
-    let reader = if &magic == b"GAGINDEX" {
+    let sidecar = if detached || options.embedded_only {
+        None
+    } else {
+        Source::sibling(&options.source, token)?
+    };
+    let reader = if detached {
+        #[cfg(feature = "http")]
+        if matches!(options.source, ArchiveSource::Http { index: Some(_), .. }) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "unexpected second detached index",
+            ));
+        }
         if !offline_allowed {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -71,19 +130,10 @@ pub(crate) fn with_reader<T>(
             ));
         }
         Reader::open_index(&source, limits)?
-    } else if options.embedded_only {
-        Reader::open(&source, limits)?
+    } else if let Some(index) = &sidecar {
+        Reader::open_pair(&source, index, limits)?
     } else {
-        match Source::open(&sidecar_path(&options.source), token) {
-            Ok(index) => {
-                sidecar = index;
-                Reader::open_pair(&source, &sidecar, limits)?
-            }
-            Err(error) if io_errno(&error) == Some(rustix::io::Errno::NOENT) => {
-                Reader::open(&source, limits)?
-            }
-            Err(error) => return Err(error),
-        }
+        Reader::open(&source, limits)?
     };
     check_count(&reader, options)?;
     operation(&reader)
@@ -95,12 +145,20 @@ pub fn index(
     destination: Option<&Path>,
     ctx: &mut OperationContext<'_>,
 ) -> Result<IndexReport> {
-    let destination = destination
-        .map(Path::to_owned)
-        .unwrap_or_else(|| sidecar_path(&options.source));
+    let destination = match (destination, &options.source) {
+        (Some(path), _) => path.to_owned(),
+        (None, ArchiveSource::Local(path)) => sidecar_path(path),
+        #[cfg(feature = "http")]
+        (None, ArchiveSource::Http { .. }) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "specify a local output for the remote index",
+            ));
+        }
+    };
     ctx.cancellation.check()?;
     require_free(&destination)?;
-    let source = Source::open(&options.source, &ctx.cancellation)?;
+    let (source, _) = Source::primary(&options.source, &ctx.cancellation)?;
     let reader = Reader::open(&source, options.limits.read)?;
     check_count(&reader, options)?;
     reader.verify_index()?;

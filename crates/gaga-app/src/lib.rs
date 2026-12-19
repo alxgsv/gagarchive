@@ -1,10 +1,16 @@
 //! Application contracts shared by the CLI, desktop client, and bindings.
-//! Local operations accept an explicit context for progress and cancellation.
+//! Operations accept an explicit context for progress and cancellation.
 
 mod archive;
 mod extract;
+#[cfg(feature = "http")]
+pub mod http;
 mod local;
 mod pack;
+#[cfg(feature = "http")]
+mod remote;
+#[cfg(feature = "http")]
+pub use http::{HttpOptions, HttpSource};
 
 pub use archive::{index, list, verify};
 pub use extract::extract;
@@ -122,18 +128,41 @@ impl PackOptions {
     }
 }
 
-/// Archive or detached index to read. Archive operations check a sibling
-/// .ggi when present unless embedded_only is set.
+/// An explicit local or remote object. Network access is never inferred from a local path.
+#[derive(Clone, Debug)]
+pub enum ArchiveSource {
+    Local(PathBuf),
+    #[cfg(feature = "http")]
+    Http {
+        object: HttpSource,
+        index: Option<HttpSource>,
+    },
+}
+
+/// Local archives check a sibling .ggi when present unless embedded_only is set.
 #[derive(Clone, Debug)]
 pub struct ArchiveOptions {
-    pub source: PathBuf,
+    pub source: ArchiveSource,
     pub embedded_only: bool,
     pub limits: Limits,
 }
 impl ArchiveOptions {
     pub fn new(source: impl Into<PathBuf>) -> Self {
         Self {
-            source: source.into(),
+            source: ArchiveSource::Local(source.into()),
+            embedded_only: false,
+            limits: Limits::default(),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl ArchiveOptions {
+    /// Reuse one pinned HTTP source across operations. Supply an explicit
+    /// second source to match a detached index against its archive.
+    pub fn http(object: HttpSource, index: Option<HttpSource>) -> Self {
+        Self {
+            source: ArchiveSource::Http { object, index },
             embedded_only: false,
             limits: Limits::default(),
         }
@@ -149,8 +178,12 @@ pub struct ExtractOptions {
 }
 impl ExtractOptions {
     pub fn new(source: impl Into<PathBuf>) -> Self {
+        Self::from_archive(ArchiveOptions::new(source))
+    }
+
+    pub fn from_archive(archive: ArchiveOptions) -> Self {
         Self {
-            archive: ArchiveOptions::new(source),
+            archive,
             path: None,
             destination: ".".into(),
         }

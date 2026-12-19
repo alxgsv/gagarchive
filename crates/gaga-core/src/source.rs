@@ -1,11 +1,21 @@
 use crate::{Error, ErrorKind, Result};
 
+/// A sequential reader for one exact file range. Fill each requested chunk
+/// completely or fail. Dropping this callback closes an unfinished transfer.
+pub type PayloadStream = Box<dyn FnMut(&mut [u8]) -> Result<()> + Send>;
+
 /// One immutable object. All offsets are relative to its first byte.
 pub trait ByteSource {
     fn byte_len(&self) -> u64;
 
     /// Fill the entire buffer or return an error. Discard its contents on error.
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()>;
+
+    /// Optionally open one sequential transfer per file. The default reads
+    /// bounded chunks with `read_exact_at`.
+    fn open_payload(&self, _range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
+        Ok(None)
+    }
 }
 
 impl ByteSource for [u8] {
@@ -72,6 +82,11 @@ impl ByteSource for FileSource {
 pub trait AsyncByteSource {
     fn size(&self) -> u64;
     fn read_range(&self, offset: u64, buffer: &mut [u8]) -> impl Future<Output = Result<()>>;
+
+    /// Hook for synchronous adapters. Async sources use `read_range` by default.
+    fn blocking_payload(&self, _range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
+        Ok(None)
+    }
 }
 
 impl<T: ByteSource + ?Sized> AsyncByteSource for T {
@@ -80,6 +95,9 @@ impl<T: ByteSource + ?Sized> AsyncByteSource for T {
     }
     async fn read_range(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
         self.read_exact_at(offset, buffer)
+    }
+    fn blocking_payload(&self, range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
+        self.open_payload(range)
     }
 }
 

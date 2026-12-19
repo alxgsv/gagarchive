@@ -34,5 +34,5 @@ pub use error::{Error, ErrorKind, Result};
 pub use footer::{Footer, ObjectKind, ReadOptions};
 pub use index::{ArchiveInfo, Codec, Entry, EntryKind, check_path};
 pub use reader::{Entries, Pairing, ReadEntry, Reader};
-pub use source::{AsyncByteSource, ByteSource, FileSource};
+pub use source::{AsyncByteSource, ByteSource, FileSource, PayloadStream};
 pub use writer::{EntryMetadata, WriteOptions, WritePosition, Writer, new_archive_id};

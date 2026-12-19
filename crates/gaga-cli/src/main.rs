@@ -12,7 +12,7 @@ use std::process::ExitCode;
 #[command(
     name = "gaga",
     version,
-    about = "Create, inspect and restore local Gagarchive files"
+    about = "Create, inspect and restore Gagarchive files"
 )]
 struct Cli {
     /// Emit JSON Lines on stdout.
@@ -33,19 +33,57 @@ struct Cli {
 
 #[derive(Args)]
 struct Archive {
+    #[cfg_attr(feature = "http", arg(help = "Local file or HTTP(S) URL"))]
+    #[cfg_attr(not(feature = "http"), arg(help = "Local file"))]
     archive: PathBuf,
-    /// Ignore the sibling .ggi and use the embedded index.
+    /// Ignore a local sibling .ggi and use the embedded index.
     #[arg(long)]
     embedded_only: bool,
+    /// Match an explicit remote .ggi against the HTTP(S) archive.
+    #[cfg(feature = "http")]
+    #[arg(long, conflicts_with = "embedded_only")]
+    index_url: Option<String>,
+}
+
+fn remote_url(path: &std::path::Path) -> Option<&str> {
+    path.to_str().filter(|text| {
+        text.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+    })
 }
 
 impl Archive {
-    fn options(self, limits: Limits) -> ArchiveOptions {
-        ArchiveOptions {
-            source: self.archive,
-            embedded_only: self.embedded_only,
-            limits,
-        }
+    fn options(self, limits: Limits) -> Result<ArchiveOptions> {
+        let mut options = if let Some(url) = remote_url(&self.archive) {
+            #[cfg(feature = "http")]
+            {
+                let object = gaga_app::HttpSource::open(url)?;
+                let index = self
+                    .index_url
+                    .as_deref()
+                    .map(gaga_app::HttpSource::open)
+                    .transpose()?;
+                ArchiveOptions::http(object, index)
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                let _ = url;
+                return Err(Error::new(ErrorKind::Unsupported, "HTTP support disabled"));
+            }
+        } else {
+            #[cfg(feature = "http")]
+            if self.index_url.is_some() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "--index-url requires an HTTP(S) archive",
+                ));
+            }
+            ArchiveOptions::new(self.archive)
+        };
+        options.limits = limits;
+        options.embedded_only = self.embedded_only;
+        Ok(options)
     }
 }
 
@@ -169,8 +207,20 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Index { archive, output } => {
-            let mut options = ArchiveOptions::new(archive);
-            options.limits = limits;
+            #[cfg(feature = "http")]
+            if remote_url(&archive).is_some() && output.is_none() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "specify -o for a remote archive",
+                ));
+            }
+            let options = Archive {
+                archive,
+                embedded_only: true,
+                #[cfg(feature = "http")]
+                index_url: None,
+            }
+            .options(limits)?;
             let result = gaga_app::index(&options, output.as_deref(), &mut ctx)?;
             emit(
                 &mut out,
@@ -185,7 +235,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Ls { source, path } => {
             gaga_app::list(
-                &source.options(limits),
+                &source.options(limits)?,
                 path.as_deref(),
                 &mut ctx,
                 |entry| {
@@ -211,7 +261,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Verify { source } => {
-            let result = gaga_app::verify(&source.options(limits), &mut ctx)?;
+            let result = gaga_app::verify(&source.options(limits)?, &mut ctx)?;
             emit(
                 &mut out,
                 cli.json,
@@ -224,9 +274,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
             output,
         } => {
-            let mut options = ExtractOptions::new(source.archive);
-            options.archive.embedded_only = source.embedded_only;
-            options.archive.limits = limits;
+            let mut options = ExtractOptions::from_archive(source.options(limits)?);
             options.path = path;
             if let Some(output) = output {
                 options.destination = output;
@@ -246,7 +294,15 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        // clap normally quotes unexpected arguments, including entire signed URLs.
+        if error.use_stderr() && error.to_string().contains("://") {
+            eprintln!("gaga: invalid arguments (URL omitted). See gaga --help.");
+            std::process::exit(2);
+        }
+        error.exit()
+    });
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("gaga: {error}");
