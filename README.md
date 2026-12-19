@@ -1,8 +1,14 @@
 # Gagarchive
 
-Gagarchive is a proposed archive format for storing many files in one
-immutable object. If you know a file's path, you can retrieve it over HTTP
-without downloading the whole archive. Each file is stored as-is or
+Gagarchive is a proposed format for finding files in long-term storage
+when you remember only part of a name or path. Store immutable `.gga`
+archives in S3 Glacier Deep Archive and keep their optional `.ggi` indexes
+in S3 Standard or on disk. Each index contains the original paths. Scan
+the available indexes to find matching files and decide which archives
+to restore while their data is still offline.
+
+Once the archive is readable, you can retrieve a file by path over S3 or
+HTTP without downloading the whole archive. Each file is stored as-is or
 compressed independently with Zstandard.
 
 The [version 1 format specification](docs/format-v1.md) is a draft.
@@ -170,9 +176,10 @@ both files in the same directory with the same base name. For example,
 name does not end in `.gga`, the application appends `.ggi` to the whole
 name, so `backup.2024.12` pairs with `backup.2024.12.ggi`.
 
-To search across many archives, an application can build a local catalog
-from their `.ggi` files. The catalog is optional and can be rebuilt from the
-indexes at any time.
+Use `gaga objects --indexes-only` on an S3 prefix to discover its indexes,
+then run `gaga ls` with a glob on each candidate `.ggi`. An optional local
+catalog for repeated searches across archives is planned and can be built
+from the same indexes. [Catalog plan](plan/10-catalog.md)
 
 ## Local CLI
 
@@ -807,14 +814,16 @@ part receipts, validation and failure handling.
 
 ### Find and restore a file
 
-S3 Glacier Deep Archive makes the **whole archive object** available
-before any range can be read. File selection happens separately. If you
-have an index, browse it offline or in S3 Standard to find an archive.
-The restore itself requires only its S3 URI.
+Suppose you remember `birthday` in the filename and want to check two
+years of photos. Search the `.ggi` objects in S3 Standard with a glob at
+any directory depth. If the match is in the 2024 index, preview restoration
+of its sibling `.gga`. S3 restores the **whole archive object** before
+its file data can be read by range.
 
 ```sh
-gaga ls photos.ggi '2024/**/*.jpg'
-archive='s3://my-archive/archives/photos.gga'
+gaga ls s3://my-archive/archives/photos.2023.ggi '**/*birthday*.jpg'
+gaga ls s3://my-archive/archives/photos.2024.ggi '**/*birthday*.jpg'
+archive='s3://my-archive/archives/photos.2024.gga'
 gaga restore "$archive" --dry-run --tier bulk --days 7
 ```
 
@@ -865,12 +874,12 @@ each invocation starts with the current key. Keep unversioned keys stable
 throughout restoration and extraction.
 
 ```sh
-# Once available, use the embedded index even if the .ggi was lost.
-gaga extract "$archive" '2024/**/*.jpg' -o ./restored
+# Once available, extract the path returned by the search.
+gaga extract "$archive" 2024/events/birthday.jpg -o ./restored
 
 # Or read a specific version and match a supplied external index.
-gaga extract "$archive" 2024/birthday.jpg --version-id "$version" \
-  --index-url s3://my-archive/archives/photos.ggi -o ./one-file
+gaga extract "$archive" 2024/events/birthday.jpg --version-id "$version" \
+  --index-url s3://my-archive/archives/photos.2024.ggi -o ./one-file
 ```
 
 The [Rust API](crates/gaga-app/src/s3/restore.rs) exposes
@@ -913,6 +922,53 @@ upload requests.
 
 This estimate uses decimal units and one PUT per object. It ignores
 compression, index overhead, multipart uploads, storage, and retrieval fees.
+
+## Related projects
+
+If you need one photo from years of archives, use the `.ggi` files to find
+the `.gga` that contains it. The CLI previews, requests, and checks the
+restore for that object. S3 makes a temporary copy of the **whole `.gga`
+object** available. The client then fetches the index metadata it needs
+and the selected file's byte range. Each `.gga` embeds its own index, so
+you can also read the restored archive on its own if you lose the `.ggi`.
+[Find and restore a file](#find-and-restore-a-file) ·
+[AWS restore documentation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects.html)
+
+- **COTAR** stores path hashes and byte locations in `.tar.index`. A
+  readable index can locate a file by its exact path before S3 restores
+  the TAR. To discover a path from a partial name or a glob while the TAR
+  is offline, you would need to keep a separate listing of the original
+  paths. Gagarchive's `.ggi` already contains those paths and can be
+  scanned directly.
+  [COTAR core documentation](https://github.com/linz/cotar/tree/master/packages/core#readme)
+- **CloudZip** reads the central directory from the ZIP object. Its normal
+  listing and extraction commands both have to wait until that object is
+  readable. [CloudZip README](https://github.com/ozkatz/cloudzip#readme)
+- **ARCX** also keeps its manifest inside the archive, so remote listing
+  has to wait for restoration. Extraction then reads the manifest and
+  decompresses the blocks that contain the requested file, which may
+  also contain other files. [ARCX README](https://github.com/HighpassStudio/arcx#readme)
+- **MinIO zipindex** preserves file names in a compact ZIP index that can
+  be generated and saved before the ZIP moves to Deep Archive. The Go
+  library leaves index discovery, searching across archives, and the S3
+  restore workflow to the application.
+  [zipindex README](https://github.com/minio/zipindex#readme)
+- **AWS Small Files Archiver** can browse cold TARs through a shared
+  S3 Tables manifest. Its range-based extraction works on restored,
+  uncompressed TARs. Gagarchive needs only the per-archive `.ggi` for
+  offline browsing and supports range extraction with per-file compression.
+  [Small Files Archiver README](https://github.com/aws-samples/small-files-archiving-solution#readme)
+- **Kopia** keeps deduplicated snapshots in a shared backup repository.
+  Its documentation says the repository requires storage with immediate
+  reads and excludes delayed-access classes such as Deep Archive.
+  [Kopia storage classes](https://kopia.io/docs/advanced/storage-tiers/)
+
+ZIP64 with a separate index is a viable way to retain ZIP compatibility.
+The ZIP64 format keeps the central directory inside the archive, so that
+workflow needs an additional index format and tools that can publish and
+browse the index independently. Gagarchive specifies both representations
+of the same paged index and ships the tools to use them together.
+[ZIP format specification](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT)
 
 ## License
 
