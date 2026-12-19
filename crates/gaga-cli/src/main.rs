@@ -81,11 +81,12 @@ fn s3_uri(path: &std::path::Path) -> Option<&str> {
 }
 
 fn local_output(path: &std::path::Path) -> Result<()> {
+    require_local(path, "specify a local destination")
+}
+
+fn require_local(path: &std::path::Path, message: &'static str) -> Result<()> {
     if remote_url(path).is_some() || s3_uri(path).is_some() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "specify a local destination",
-        ));
+        return Err(Error::new(ErrorKind::Unsupported, message));
     }
     Ok(())
 }
@@ -150,6 +151,35 @@ enum Policy {
     Zstd,
 }
 
+#[cfg(feature = "s3")]
+#[derive(Args)]
+struct TransferArgs {
+    /// Estimate remote output and scratch space without writing to S3.
+    #[arg(long)]
+    dry_run: bool,
+    /// Storage class of the .gga object. The .ggi is always Standard.
+    #[arg(long,value_parser=["DEEP_ARCHIVE","STANDARD"])]
+    storage_class: Option<String>,
+    /// Existing local directory for private S3 scratch files.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+}
+
+#[cfg(feature = "s3")]
+impl TransferArgs {
+    fn options(&self) -> gaga_app::s3::TransferOptions {
+        use gaga_app::s3::{ArchiveClass, TransferOptions};
+        TransferOptions {
+            work_dir: self.work_dir.clone(),
+            storage_class: match self.storage_class.as_deref() {
+                Some("STANDARD") => ArchiveClass::Standard,
+                _ => ArchiveClass::DeepArchive,
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show the effective AWS account and principal ARN using STS.
@@ -166,6 +196,14 @@ enum Command {
         #[arg(long)]
         indexes_only: bool,
     },
+    /// Upload an existing .gga and publish its embedded index beside it.
+    #[cfg(feature = "s3")]
+    Upload {
+        archive: PathBuf,
+        destination: String,
+        #[command(flatten)]
+        transfer: TransferArgs,
+    },
     /// Archive a file or the contents of a directory.
     Pack {
         source: PathBuf,
@@ -179,6 +217,9 @@ enum Command {
         /// Limit bytes used by the temporary SQLite inventory file.
         #[arg(long)]
         max_inventory_bytes: Option<u64>,
+        #[cfg(feature = "s3")]
+        #[command(flatten)]
+        transfer: TransferArgs,
     },
     /// Rebuild the external index without decoding files.
     Index {
@@ -228,6 +269,60 @@ fn emit(
         writeln!(out, "{text}")
     };
     result.map_err(|e| Error::new(ErrorKind::Unavailable, "write stdout").with_source(e))
+}
+
+#[cfg(feature = "s3")]
+fn send_transfer(
+    transfer: gaga_app::s3::Transfer,
+    dry_run: bool,
+    out: &mut impl Write,
+    json: bool,
+    ctx: &mut OperationContext<'_>,
+) -> Result<()> {
+    let plan = transfer.plan();
+    let archive = format!("s3://{}/{}", plan.archive.bucket(), plan.archive.key());
+    let index = format!("s3://{}/{}", plan.index.bucket(), plan.index.key());
+    if dry_run {
+        return emit(
+            out,
+            json,
+            json!({"archive":archive,"index":index,"storage_class":plan.storage_class.as_str(),
+            "index_storage_class":"STANDARD","max_archive_bytes":plan.max_archive_bytes,
+            "max_index_bytes":plan.max_index_bytes,"part_bytes":plan.part_bytes,"scratch_bytes":plan.scratch_bytes}),
+            format_args!(
+                "{} ({}) and {} (STANDARD)\nAt most {} archive bytes, {} index bytes, {} bytes per part, {} additional scratch bytes",
+                safe_text(&archive),
+                plan.storage_class.as_str(),
+                safe_text(&index),
+                plan.max_archive_bytes,
+                plan.max_index_bytes,
+                plan.part_bytes,
+                plan.scratch_bytes
+            ),
+        );
+    }
+    let job = plan.job_dir.clone();
+    let id = plan.archive_id.clone();
+    let stage = plan.stage.key().to_owned();
+    let result = transfer.execute(ctx).inspect_err(|_| {
+        if job.join("pending").exists() {
+            eprintln!("gaga: incomplete publication. Check job {job:?} and staging key {stage}");
+        }
+    })?;
+    emit(
+        out,
+        json,
+        json!({"archive":archive,"index":index,"archive_id":id,"entries":result.archive.entries,
+        "archive_size":result.archive.archive_size,"index_size":result.archive.index_size,
+        "index_sha256":result.index_sha256,"parts":result.parts.len(),"peak_part_bytes":result.spool.peak_bytes}),
+        format_args!(
+            "Uploaded {} bytes in {} parts to {} and published {}",
+            result.archive.archive_size,
+            result.parts.len(),
+            safe_text(&archive),
+            safe_text(&index)
+        ),
+    )
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -315,25 +410,58 @@ fn run(cli: Cli) -> Result<()> {
                 ctx.report(progress)
             })
         }
+        #[cfg(feature = "s3")]
+        Command::Upload {
+            archive,
+            destination,
+            transfer,
+        } => {
+            require_local(&archive, "specify a local archive")?;
+            let dest = destination.parse()?;
+            let job = cli
+                .aws
+                .client()?
+                .upload(archive, dest, transfer.options(), limits, &ctx)?;
+            send_transfer(job, transfer.dry_run, &mut out, cli.json, &mut ctx)
+        }
         Command::Pack {
             source,
             output,
             index,
             compression,
             max_inventory_bytes,
+            #[cfg(feature = "s3")]
+            transfer,
         } => {
+            let compression = match compression.unwrap_or(Policy::Auto) {
+                Policy::Auto => Compression::Auto,
+                Policy::Store => Compression::Store,
+                Policy::Zstd => Compression::Zstandard,
+            };
+            #[cfg(feature = "s3")]
+            if let Some(uri) = s3_uri(&output) {
+                let dest = gaga_app::s3::S3Uri::parse_object(uri)?;
+                let mut options = PackOptions::s3(source, dest);
+                options.compression = compression;
+                options.limits = limits;
+                options.max_inventory_bytes = max_inventory_bytes;
+                let job = cli.aws.client()?.pack(&options, transfer.options(), &ctx)?;
+                return send_transfer(job, transfer.dry_run, &mut out, cli.json, &mut ctx);
+            } else if transfer.dry_run
+                || transfer.storage_class.is_some()
+                || transfer.work_dir.is_some()
+            {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "transfer options require an S3 destination",
+                ));
+            }
             local_output(&output)?;
             let mut options = PackOptions::new(source, output);
             options.create_external_index = index;
             options.max_inventory_bytes = max_inventory_bytes;
             options.limits = limits;
-            if let Some(policy) = compression {
-                options.compression = match policy {
-                    Policy::Auto => Compression::Auto,
-                    Policy::Store => Compression::Store,
-                    Policy::Zstd => Compression::Zstandard,
-                };
-            }
+            options.compression = compression;
             let result = gaga_app::pack(&options, &mut ctx)?;
             emit(
                 &mut out,

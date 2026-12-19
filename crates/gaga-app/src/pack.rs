@@ -12,7 +12,7 @@ use rustix::fs::{self, AtFlags, FileType};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 fn database(error: rusqlite::Error) -> Error {
@@ -75,7 +75,7 @@ fn relative(root: &File, path: &str, directory: bool) -> Result<File> {
 
 struct Inventory<'a> {
     db: &'a Connection,
-    options: &'a PackOptions,
+    limits: &'a crate::Limits,
     count: u64,
     bytes: u64,
     directory_bytes: u64,
@@ -89,20 +89,20 @@ impl Inventory<'_> {
                 "source path cannot be represented in v1",
             )
         })?;
-        if self.count >= self.options.limits.max_entries {
+        if self.count >= self.limits.max_entries {
             return Err(limit("bound input entry count"));
         }
         self.count += 1;
         self.bytes = self
             .bytes
             .checked_add(m.size)
-            .filter(|&n| n <= self.options.limits.read.max_output_bytes)
+            .filter(|&n| n <= self.limits.read.max_output_bytes)
             .ok_or_else(|| limit("bound input size"))?;
         if m.directory {
             self.directory_bytes = self
                 .directory_bytes
                 .checked_add(path.len() as u64)
-                .filter(|&n| n <= self.options.limits.read.max_directory_bytes)
+                .filter(|&n| n <= self.limits.read.max_directory_bytes)
                 .ok_or_else(|| limit("bound directory paths"))?;
             self.db
                 .execute("INSERT INTO pending VALUES (?1)", [path])
@@ -207,11 +207,11 @@ fn choose(file: &mut File, policy: Compression, level: i32) -> Result<(Codec, Ve
     Ok((codec, prefix))
 }
 
-fn inventory(
+fn inventory<D>(
     root: &File,
     directory: bool,
     job: &Path,
-    options: &PackOptions,
+    options: &PackOptions<D>,
     ctx: &OperationContext<'_>,
 ) -> Result<Connection> {
     let mut db = Connection::open(job.join("inventory.sqlite")).map_err(database)?;
@@ -240,7 +240,7 @@ fn inventory(
     let tx = db.transaction().map_err(database)?;
     let mut inventory = Inventory {
         db: &tx,
-        options,
+        limits: &options.limits,
         count: 0,
         bytes: 0,
         directory_bytes: 0,
@@ -278,150 +278,234 @@ pub fn pack(options: &PackOptions, ctx: &mut OperationContext<'_>) -> Result<Pac
         }
         require_free(&sidecar)?;
     }
-    // A trailing slash or '/.' would make the kernel follow a directory
-    // symlink before O_NOFOLLOW can check the final component.
-    let source: std::path::PathBuf = options.source.components().collect();
-    let source_type = source
-        .symlink_metadata()
-        .map_err(io_error("inspect source"))?
-        .file_type();
-    if !source_type.is_file() && !source_type.is_dir() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "source is a link or special file",
-        ));
-    }
-    let root = open_input(&source)?;
     let job = tempfile::Builder::new()
         .prefix(".gaga-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent(&options.destination))
         .map_err(io_error("create packing workspace"))?;
-    let root_state = snapshot(&root)?;
-    let directory = root_state.directory;
-    let mut db = inventory(&root, directory, job.path(), options, ctx)?;
-    let mut progress = Progress::default();
-    ctx.report(progress)?;
-    let scratch = || tempfile::tempfile_in(job.path()).map_err(io_error("create index spool"));
+    let prepared = PreparedPack::new(options, job.path(), ctx)?;
     let output = || NamedTempFile::new_in(job.path()).map_err(io_error("stage output"));
     let mut archive = output()?;
     let mut index = options.create_external_index.then(output).transpose()?;
-    let settings = WriteOptions::default();
-    let mut writer = Writer::with_spools(archive.as_file_mut(), settings, scratch()?, scratch()?)?;
-    let token = ctx.cancellation.clone();
-    writer.set_cancel_check(move || token.check().is_err());
-    let tx = db.transaction().map_err(database)?;
-    {
-        let mut statement = tx
-            .prepare(
-                "SELECT path, dir, size, mode, modified, identity
-                 FROM files ORDER BY path COLLATE BINARY",
-            )
-            .map_err(database)?;
-        let mut record = tx
-            .prepare("INSERT INTO settings VALUES (?1,?2,?3)")
-            .map_err(database)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    Snapshot {
-                        directory: row.get(1)?,
-                        size: row.get(2)?,
-                        mode: row.get(3)?,
-                        modified: row.get(4)?,
-                        identity: row.get(5)?,
-                    },
-                ))
-            })
-            .map_err(database)?;
-        for row in rows {
-            ctx.cancellation.check()?;
-            let (path, expected) = row.map_err(database)?;
-            let reopen = || {
-                if directory {
-                    relative(&root, &path, expected.directory)
-                } else {
-                    open_input(&source)
-                }
-                .map_err(|error| {
-                    use rustix::io::Errno;
-                    match io_errno(&error) {
-                        Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => changed(),
-                        _ => error,
-                    }
-                })
-            };
-            let mut file = reopen()?;
-            if snapshot(&file)? != expected {
-                return Err(changed());
-            }
-            let metadata = EntryMetadata {
-                mode: Some(expected.mode),
-                mtime_ns: Some(expected.modified),
-            };
-            let entry = if expected.directory {
-                writer.add_directory(&path, metadata)?
-            } else {
-                let (codec, prefix) = choose(&mut file, options.compression, settings.zstd_level)?;
-                writer.add_file(
-                    &path,
-                    metadata,
-                    codec,
-                    Cursor::new(prefix)
-                        .chain(&mut file)
-                        .take(expected.size.saturating_add(1)),
-                )?
-            };
-            if entry.original_size != expected.size
-                || snapshot(&file)? != expected
-                || snapshot(&reopen()?)? != expected
-            {
-                return Err(changed());
-            }
-            let codec = match entry.codec {
-                Codec::Store => "store",
-                Codec::Zstandard => "zstd",
-            };
-            record
-                .execute(params![path, codec, settings.zstd_level])
-                .map_err(database)?;
-            let position = writer.position();
-            if position.descriptor_bytes.saturating_add(64) > options.limits.read.max_root_bytes {
-                return Err(limit("bound index root"));
-            }
-            progress.completed_entries += 1;
-            progress.input_bytes += entry.original_size;
-            progress.output_bytes = position.archive_offset;
-            ctx.report(progress)?;
-        }
-    }
-    tx.commit().map_err(database)?;
-    if snapshot(&root)? != root_state {
-        return Err(changed());
-    }
-    let pos = writer.checkpoint()?;
-    if pos.descriptor_bytes.saturating_add(64) > options.limits.read.max_root_bytes {
-        return Err(limit("bound index root"));
-    }
-    let info = match index.as_mut() {
-        Some(index) => writer.finish_with_index(index.as_file_mut())?,
-        None => writer.finish()?,
-    };
-    progress.output_bytes = info.archive_size;
-    ctx.report(progress)?;
+    let report = prepared.write(
+        job.path(),
+        archive.as_file_mut(),
+        index.as_mut().map(NamedTempFile::as_file_mut),
+        WriteOptions::default(),
+        ctx,
+    )?;
     publish(archive, &options.destination)?;
     if let Some(index) = index {
         publish(index, &sidecar)?;
     }
-    Ok(PackReport {
-        archive_id: info.archive_id,
-        archive_size: info.archive_size,
-        index_size: info.index_size,
-        entries: info.entry_count,
-    })
+    Ok(report)
 }
 
+pub(crate) struct PreparedPack {
+    db: Connection,
+    source: PathBuf,
+    root: File,
+    root_state: Snapshot,
+    limits: crate::Limits,
+    compression: Compression,
+}
+
+impl PreparedPack {
+    pub(crate) fn new<D>(
+        options: &PackOptions<D>,
+        job: &Path,
+        ctx: &OperationContext<'_>,
+    ) -> Result<Self> {
+        // A trailing slash or '/.' would make the kernel follow a directory
+        // symlink before O_NOFOLLOW can check the final component.
+        let source: std::path::PathBuf = options.source.components().collect();
+        let source_type = source
+            .symlink_metadata()
+            .map_err(io_error("inspect source"))?
+            .file_type();
+        if !source_type.is_file() && !source_type.is_dir() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "source is a link or special file",
+            ));
+        }
+        let root = open_input(&source)?;
+        let root_state = snapshot(&root)?;
+        let directory = root_state.directory;
+        let db = inventory(&root, directory, job, options, ctx)?;
+        Ok(Self {
+            db,
+            source,
+            root,
+            root_state,
+            limits: options.limits,
+            compression: options.compression,
+        })
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn bounds(&self) -> Result<(u64, u64)> {
+        let (entries, bytes, paths): (u64, u64, u64) = self
+            .db
+            .query_row(
+                "SELECT count(*), coalesce(sum(size), 0),
+                        coalesce(sum(length(cast(path AS blob))), 0)
+                 FROM files",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(database)?;
+        // One record and at most one page descriptor per entry, plus both
+        // copies of its UTF-8 key, the index magic, root header and footer.
+        let index = 136u64
+            .saturating_add(entries.saturating_mul(72 + 56))
+            .saturating_add(paths.saturating_mul(2));
+        // ZSTD_COMPRESSBOUND adds at most 1/256 plus 64 bytes per frame.
+        let expansion = if self.compression == Compression::Store {
+            0
+        } else {
+            (bytes >> 8).saturating_add(entries.saturating_mul(64))
+        };
+        Ok((
+            32u64
+                .saturating_add(bytes)
+                .saturating_add(expansion)
+                .saturating_add(index),
+            index,
+        ))
+    }
+
+    pub(crate) fn write(
+        self,
+        job: &Path,
+        archive: impl std::io::Write,
+        index: Option<&mut File>,
+        settings: WriteOptions,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<PackReport> {
+        let Self {
+            mut db,
+            source,
+            root,
+            root_state,
+            limits,
+            compression,
+        } = self;
+        let directory = root_state.directory;
+        let mut progress = Progress::default();
+        ctx.report(progress)?;
+        let scratch = || tempfile::tempfile_in(job).map_err(io_error("create index spool"));
+        let mut writer = Writer::with_spools(archive, settings, scratch()?, scratch()?)?;
+        let token = ctx.cancellation.clone();
+        writer.set_cancel_check(move || token.check().is_err());
+        let tx = db.transaction().map_err(database)?;
+        {
+            let mut statement = tx
+                .prepare(
+                    "SELECT path, dir, size, mode, modified, identity
+                 FROM files ORDER BY path COLLATE BINARY",
+                )
+                .map_err(database)?;
+            let mut record = tx
+                .prepare("INSERT INTO settings VALUES (?1,?2,?3)")
+                .map_err(database)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        Snapshot {
+                            directory: row.get(1)?,
+                            size: row.get(2)?,
+                            mode: row.get(3)?,
+                            modified: row.get(4)?,
+                            identity: row.get(5)?,
+                        },
+                    ))
+                })
+                .map_err(database)?;
+            for row in rows {
+                ctx.cancellation.check()?;
+                let (path, expected) = row.map_err(database)?;
+                let reopen = || {
+                    if directory {
+                        relative(&root, &path, expected.directory)
+                    } else {
+                        open_input(&source)
+                    }
+                    .map_err(|error| {
+                        use rustix::io::Errno;
+                        match io_errno(&error) {
+                            Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => changed(),
+                            _ => error,
+                        }
+                    })
+                };
+                let mut file = reopen()?;
+                if snapshot(&file)? != expected {
+                    return Err(changed());
+                }
+                let metadata = EntryMetadata {
+                    mode: Some(expected.mode),
+                    mtime_ns: Some(expected.modified),
+                };
+                let entry = if expected.directory {
+                    writer.add_directory(&path, metadata)?
+                } else {
+                    let (codec, prefix) = choose(&mut file, compression, settings.zstd_level)?;
+                    writer.add_file(
+                        &path,
+                        metadata,
+                        codec,
+                        Cursor::new(prefix)
+                            .chain(&mut file)
+                            .take(expected.size.saturating_add(1)),
+                    )?
+                };
+                if entry.original_size != expected.size
+                    || snapshot(&file)? != expected
+                    || snapshot(&reopen()?)? != expected
+                {
+                    return Err(changed());
+                }
+                let codec = match entry.codec {
+                    Codec::Store => "store",
+                    Codec::Zstandard => "zstd",
+                };
+                record
+                    .execute(params![path, codec, settings.zstd_level])
+                    .map_err(database)?;
+                let position = writer.position();
+                if position.descriptor_bytes.saturating_add(64) > limits.read.max_root_bytes {
+                    return Err(limit("bound index root"));
+                }
+                progress.completed_entries += 1;
+                progress.input_bytes += entry.original_size;
+                progress.output_bytes = position.archive_offset;
+                ctx.report(progress)?;
+            }
+        }
+        tx.commit().map_err(database)?;
+        if snapshot(&root)? != root_state {
+            return Err(changed());
+        }
+        let pos = writer.checkpoint()?;
+        if pos.descriptor_bytes.saturating_add(64) > limits.read.max_root_bytes {
+            return Err(limit("bound index root"));
+        }
+        let info = match index {
+            Some(index) => writer.finish_with_index(index)?,
+            None => writer.finish()?,
+        };
+        progress.output_bytes = info.archive_size;
+        ctx.report(progress)?;
+        Ok(PackReport {
+            archive_id: info.archive_id,
+            archive_size: info.archive_size,
+            index_size: info.index_size,
+            entries: info.entry_count,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

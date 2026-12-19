@@ -33,11 +33,11 @@ pub enum Compression {
     Zstandard,
 }
 
-/// Inputs for a local pack operation. Paths belong to the host filesystem.
+/// Pack a local source into a filesystem path or an explicit S3 destination.
 #[derive(Clone, Debug)]
-pub struct PackOptions {
+pub struct PackOptions<D = PathBuf> {
     pub source: PathBuf,
-    pub destination: PathBuf,
+    pub destination: D,
     pub compression: Compression,
     pub create_external_index: bool,
     pub limits: Limits,

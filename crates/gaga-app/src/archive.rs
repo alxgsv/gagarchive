@@ -60,7 +60,10 @@ impl Source {
 
     fn open(path: &Path, token: &CancellationToken) -> Result<Self> {
         token.check()?;
-        let file = crate::local::open_input(path)?;
+        Self::from_file(crate::local::open_input(path)?, token)
+    }
+
+    pub(crate) fn from_file(file: std::fs::File, token: &CancellationToken) -> Result<Self> {
         if !file
             .metadata()
             .map_err(io_error("inspect archive or index"))?

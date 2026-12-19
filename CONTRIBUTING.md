@@ -72,6 +72,7 @@ both single-transport CLI builds with the following commands.
 ```sh
 cargo test --frozen -p gaga-app --features s3 --test s3
 cargo test --frozen -p gaga-cli --test s3
+cargo test --frozen --workspace --test upload
 cargo check --frozen -p gaga-cli --no-default-features --features http
 cargo check --frozen -p gaga-cli --no-default-features --features s3
 ```
@@ -82,6 +83,18 @@ the cryptographic signature. Tests use generated profiles and simulated
 sessions in isolated subprocesses or inject test clients. Keep AWS service
 endpoints, metadata endpoints and credential caches isolated from developer
 settings. Never print SDK errors, request authorization headers or tokens.
+
+The [multipart endpoint](tests/support/upload.rs) reconstructs uploaded
+objects and validates part checksums, completion order and conditions.
+Run the 2 TiB buffer simulation with
+`cargo test -p gaga-app --features s3 --lib limits_and_two_tib_spool -- --nocapture`.
+
+The ignored live test incurs AWS charges. Only run it with an explicitly
+selected disposable private bucket. It creates a new random name under
+`gaga-tests/` and leaves a tiny Deep Archive object and Standard index
+for inspection. Plan for storage and early deletion charges. Use normal
+SDK credentials and set `GAGA_TEST_BUCKET` to the bucket name before running
+`cargo test -p gaga-app --features s3 --test upload live_s3_storage_classes_and_collision -- --ignored --nocapture`.
 
 ## Format tests
 

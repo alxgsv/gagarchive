@@ -1,8 +1,13 @@
-//! Blocking, read-only Amazon S3 operations. The SDK signs requests and
+//! Blocking Amazon S3 operations. The SDK signs requests and
 //! refreshes credentials. No operation in this module starts a restoration.
 
 mod auth;
+mod multipart;
 mod source;
+mod transfer;
+
+pub use multipart::{PartReceipt, SpoolUsage};
+pub use transfer::{ArchiveClass, Transfer, TransferOptions, TransferPlan, TransferReport};
 
 pub use auth::AwsError;
 pub use source::S3Source;

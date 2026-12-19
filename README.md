@@ -11,6 +11,7 @@ detached indexes, stream individual files, and verify a complete archive.
 The Rust [Application API](crates/gaga-app/src/lib.rs) and [gaga CLI](#local-cli)
 support local archives on Unix and remote reads over
 [HTTP(S)](#reading-over-http) and [Amazon S3](#reading-from-amazon-s3).
+Experimental [direct S3 writes](#storing-archives-in-amazon-s3) are available.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust
@@ -250,8 +251,7 @@ operation. A failed file never appears at its final extraction path.
 ## Reading from Amazon S3
 
 The default CLI can browse a detached index while its archive is in
-Deep Archive. All S3 commands in this release are read-only. They never
-initiate restoration. Uploads are planned in [step 07](plan/07-direct-s3.md).
+Deep Archive. Reading, listing and uploading never initiate restoration.
 
 ### Choose an identity
 
@@ -353,14 +353,92 @@ remains `ErrorKind::NotFound`. For direct Format API use, pass the opened
 
 ## Storing archives in Amazon S3
 
-Keep the archive and index under the same prefix so you can find them
-together. Choose a storage class for each object based on how soon you
-need to read it.
+**Experimental.** Keep your original files. Interrupted transfers cannot
+yet resume. Use a private test bucket and review the plan before uploading.
+
+```sh
+gaga pack ./photos -o s3://my-archive/archives/photos.2024.gga --dry-run
+gaga pack ./photos -o s3://my-archive/archives/photos.2024.gga --progress
+gaga upload ./photos.2025.gga s3://my-archive/archives/ --storage-class STANDARD
+```
+
+`pack` streams a new archive directly to S3. `upload` verifies an existing
+local archive and then reads it again to transfer it. It uses the embedded
+index even if a local sibling exists. Give `upload` an explicit destination
+ending in `.gga` or a prefix ending in `/` to keep the local filename.
+Both commands always publish a sibling index. The archive defaults to
+`DEEP_ARCHIVE`. Use `--storage-class STANDARD` for immediate access.
 
 | Example object key | Storage class | Purpose |
 | --- | --- | --- |
 | `archives/photos.2024.gga` | S3 Glacier Deep Archive | Long-term storage of the complete archive |
 | `archives/photos.2024.ggi` | S3 Standard | Immediate access to paths, sizes, and file locations |
+
+### Plan a transfer
+
+Add `--dry-run` to either command for both destinations, the maximum
+encoded sizes, part size and an estimate of additional local space.
+It creates a temporary local inventory for packing and sends no S3
+requests. AWS configuration such as region resolution still applies.
+Use `--work-dir` to select an existing directory on a suitable filesystem.
+The default is the system temporary directory. Keep this directory private.
+
+The uploader keeps one replayable part on disk and waits for the service
+to confirm its [SHA-256 checksum](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)
+before releasing the file. Parts start at 256 MiB and grow when necessary
+to fit the [S3 multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html).
+Allow additional space for the inventory, SQLite journal and index spools.
+`--progress` reports bytes processed locally. Wait for a successful exit
+before treating both objects as published.
+
+### Publication and failure handling
+
+The client checks both names before uploading. This requires
+[HeadObject access and ListBucket to distinguish an absent key](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
+Allow multipart writes, aborts and metadata reads on both destinations and
+on `.gaga/jobs/` in the same bucket. Allow deletion of staging objects,
+including their specific versions in a versioned bucket. Restrict access to
+that prefix because the index contains file names. The uploader sets no
+public ACL. Bucket policies still apply.
+
+1. The uploader saves the index locally and stages a Standard copy at
+   `.gaga/jobs/<job-uuid>/index.stage`. Its metadata records the archive UUID,
+   the whole-index SHA-256 and the final UTF-8 index key in standard Base64
+   under `x-amz-meta-gagarchive-index-key-b64`.
+2. It completes the archive, checks its metadata, length and composite
+   checksum, then publishes and checks the sibling index. Each publication
+   uses [If-None-Match](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+   A failed precondition exits with code 7. A concurrent write (HTTP 409)
+   leaves the outcome uncertain. The client disables automatic retries of
+   completion requests and keeps recovery files when ownership is unclear.
+   The two objects become visible separately.
+3. On success the uploader removes the staging copy and local job.
+   If staging or archive completion is uncertain, or final publication fails, inspect
+   the reported job directory and staging key. Keep the local `pending`
+   file and `index.stage`. Check the archive identity before attempting
+   recovery. Automatic recovery is planned in [step 08](plan/08-resumability.md).
+   A crash can also leave incomplete multipart uploads in the bucket.
+
+### Upload from Rust
+
+Enable the `s3` feature of `gaga-app`. Both `S3Client::pack` and
+`S3Client::upload` return a single-use [transfer](crates/gaga-app/src/s3/transfer.rs).
+Inspect the plan before calling `execute`. Dropping an unused transfer
+discards its local workspace.
+
+```rust
+use gaga_app::{OperationContext, PackOptions, Result, s3::{S3Client, Transfer}};
+
+fn plan_photos(client: &S3Client, ctx: &OperationContext<'_>) -> Result<Transfer> {
+    let options = PackOptions::s3("./photos", "s3://my-archive/photos.gga".parse()?);
+    let transfer = client.pack(&options, Default::default(), ctx)?;
+    println!("Up to {} archive bytes", transfer.plan().max_archive_bytes);
+    Ok(transfer)
+}
+```
+
+See the [integration tests](crates/gaga-app/tests/upload.rs) for execution,
+part receipts, validation and failure handling.
 
 ### Find and restore a file
 
