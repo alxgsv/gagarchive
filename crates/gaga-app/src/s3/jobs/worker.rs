@@ -548,8 +548,8 @@ impl Job {
             return Ok(stats);
         }
         ctx.cancellation.check()?;
+        let s3 = client.s3.get()?;
         self.db.execute("UPDATE job SET pause=0", []).map_err(sql)?;
-        let s3 = &client.s3;
         let token = ctx.cancellation.clone();
         self.check(&token)?;
         if self.published(s3, &self.archive)?.is_none() {
@@ -619,18 +619,19 @@ impl Job {
     }
 
     pub(super) fn discard(&self, client: &S3Client) -> Result<()> {
+        let s3 = client.s3.get()?;
         self.state()?.0.cancel(
             &self.db,
             || Err(JobFailure::Published.error()),
             || {
-                self.abort_uploads(client)?;
-                self.clear_stage(&client.s3)?;
+                self.abort_uploads(s3)?;
+                self.clear_stage(s3)?;
                 self.cleanup_spool()
             },
         )
     }
 
-    fn abort_uploads(&self, client: &S3Client) -> Result<()> {
+    fn abort_uploads(&self, s3: &aws_sdk_s3::Client) -> Result<()> {
         let mut stmt = self
             .db
             .prepare("SELECT key,upload_id FROM uploads")
@@ -640,8 +641,7 @@ impl Job {
             let key: String = row.get(0).map_err(sql)?;
             let upload: String = row.get(1).map_err(sql)?;
             run(async {
-                match client
-                    .s3
+                match s3
                     .abort_multipart_upload()
                     .bucket(self.archive.bucket())
                     .key(&key)

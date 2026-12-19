@@ -9,7 +9,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -350,6 +350,98 @@ def test_open_checks_cancellation_before_any_request(restore_server: Server) -> 
     with pytest.raises(ga.CancelledError):
         client().open("s3://photos/denied.gga", cancel=token)
     assert json.loads(restore_server("trace")) == []
+
+
+FORKED = """
+import os, signal, sys
+from concurrent.futures import ThreadPoolExecutor
+import gagarchive as ga
+from gagarchive import app, s3
+
+URI = "s3://photos/single.gga"
+
+
+def apart(call, *args):
+    # On macOS a thread that has waited in native code cannot do so in a child.
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(call, *args).result()
+
+
+def use(client):
+    source = client.open(URI)
+    assert app.verify(source).info.archive_size == client.head(URI).size
+    return client, source
+
+
+def refused(call, *args):
+    try:
+        call(*args)
+    except ga.UnsupportedError as error:
+        assert "new S3Client" in str(error), error
+    else:
+        raise AssertionError("used the S3 client of another process")
+
+
+# Alarms stop even native code but are not inherited, so every process sets one.
+signal.alarm(30)
+# The child of a child inherits two unusable runtimes.
+for generation in range(3):
+    client, source = apart(lambda: use(s3.S3Client(region="eu-west-1")))
+    child = os.fork()
+    if child:
+        _, status = os.waitpid(child, 0)
+        apart(use, client)
+        sys.exit(os.waitstatus_to_exitcode(status) and f"child {generation}: {status}")
+    signal.alarm(10)
+    apart(refused, client.head, URI)
+    apart(refused, app.verify, source)
+"""
+
+
+def test_forked_children_need_their_own_client() -> None:
+    data = (VECTORS / "single.gga").read_bytes()
+
+    class KeepAlive(BaseHTTPRequestHandler):
+        """Leave connections open, as S3 does, for the client to pool."""
+
+        protocol_version = "HTTP/1.1"
+
+        def do_HEAD(self) -> None:
+            self.reply(200, data)
+
+        def do_GET(self) -> None:
+            first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+            start = int(first) if first else len(data) - int(last)
+            body = data[start : int(last) + 1 if first else None]
+            end = start + len(body) - 1
+            self.reply(206, body, f"bytes {start}-{end}/{len(data)}")
+            self.wfile.write(body)
+
+        def reply(self, status: int, body: bytes, content_range: str = "") -> None:
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", '"fixture"')
+            if content_range:
+                self.send_header("Content-Range", content_range)
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), KeepAlive) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {
+            "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}",
+            "AWS_ACCESS_KEY_ID": "TEST",
+            "AWS_SECRET_ACCESS_KEY": "fixture-only",
+            # Loading system certificates in a child would otherwise abort it.
+            "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES",
+        }
+        process = spawn(FORKED, env=env)
+        _, errors = process.communicate(timeout=60)
+        server.shutdown()
+    assert process.returncode == 0, errors
 
 
 def test_hints_name_the_python_api(monkeypatch: pytest.MonkeyPatch) -> None:

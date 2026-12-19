@@ -75,6 +75,7 @@ impl Snapshot {
         let head = run(async {
             match client
                 .s3
+                .get()?
                 .head_object()
                 .bucket(key.bucket())
                 .key(key.key())
@@ -133,6 +134,7 @@ impl Snapshot {
         let response = run(async {
             client
                 .s3
+                .get()?
                 .get_object()
                 .bucket(key.bucket())
                 .key(key.key())
@@ -312,7 +314,7 @@ impl S3Client {
             obj
         } else {
             let mut parts = Multipart::begin(
-                &self.s3,
+                self.s3.get()?,
                 &index,
                 &ctx.cancellation,
                 dir.path(),
@@ -348,7 +350,7 @@ impl S3Client {
         published.unchanged(self, &index)?;
         let archive_id = id.to_owned();
         ctx.cancellation.check()?;
-        delete_stage(&self.s3, stage, staged.etag, staged.version)?;
+        delete_stage(self.s3.get()?, stage, staged.etag, staged.version)?;
         Ok(RecoveryReport {
             archive,
             index,

@@ -33,10 +33,39 @@ pub struct AwsOptions {
     pub region: Option<String>,
 }
 
+/// Usable only in the process that created it. After a fork, create a new
+/// client in the child.
 #[derive(Clone)]
 pub struct S3Client {
-    s3: aws_sdk_s3::Client,
-    sts: Option<aws_sdk_sts::Client>,
+    s3: ProcessLocal<aws_sdk_s3::Client>,
+    sts: Option<ProcessLocal<aws_sdk_sts::Client>>,
+}
+
+// A forked child inherits pooled connections but not the threads that serve
+// them, so a request over one could wait forever. Refuse it instead.
+#[derive(Clone)]
+struct ProcessLocal<T> {
+    process: u32,
+    client: T,
+}
+
+impl<T> ProcessLocal<T> {
+    fn new(client: T) -> Self {
+        Self {
+            process: std::process::id(),
+            client,
+        }
+    }
+
+    fn get(&self) -> Result<&T> {
+        if self.process != std::process::id() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "S3 client was created before a fork. Create a new S3Client in this process",
+            ));
+        }
+        Ok(&self.client)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +197,7 @@ impl S3Client {
         object.require_key()?;
         let output = run(async {
             self.s3
+                .get()?
                 .head_object()
                 .set_version_id(version.map(str::to_owned))
                 .bucket(&object.bucket)
@@ -208,6 +238,7 @@ impl S3Client {
             token.check()?;
             let page = run(async {
                 self.s3
+                    .get()?
                     .list_objects_v2()
                     .bucket(&prefix.bucket)
                     .prefix(&prefix.key)

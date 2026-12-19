@@ -76,6 +76,7 @@ impl S3Client {
         prefix.validate_setup_prefix()?;
         let region = self
             .s3
+            .get()?
             .config()
             .region()
             .ok_or_else(|| unavailable("missing setup region"))?;
@@ -93,6 +94,7 @@ impl S3Client {
             // specific S3 error before offering a create operation.
             match self
                 .s3
+                .get()?
                 .list_objects_v2()
                 .bucket(prefix.bucket())
                 .expected_bucket_owner(&identity.account)
@@ -115,6 +117,7 @@ impl S3Client {
         if bucket_exists {
             let head = run(async {
                 self.s3
+                    .get()?
                     .head_bucket()
                     .bucket(prefix.bucket())
                     .expected_bucket_owner(&identity.account)
@@ -238,6 +241,7 @@ impl SetupPlan<'_> {
         run(async {
             client
                 .s3
+                .get()?
                 .create_bucket()
                 .bucket(location.prefix.bucket())
                 .create_bucket_configuration(config)
