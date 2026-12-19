@@ -27,20 +27,43 @@ struct Cli {
     /// Limit the number of entries in the entire archive.
     #[arg(long, global = true)]
     max_entries: Option<u64>,
+    #[command(flatten)]
+    aws: Aws,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Args)]
+struct Aws {
+    /// Use only this AWS profile for S3 and STS.
+    #[cfg(feature = "s3")]
+    #[arg(long, global = true)]
+    profile: Option<String>,
+    /// Override the SDK region for S3 and STS.
+    #[cfg(feature = "s3")]
+    #[arg(long, global = true)]
+    region: Option<String>,
+}
+
+#[cfg(feature = "s3")]
+impl Aws {
+    fn client(&self) -> Result<gaga_app::s3::S3Client> {
+        gaga_app::s3::S3Client::new(gaga_app::s3::AwsOptions {
+            profile: self.profile.clone(),
+            region: self.region.clone(),
+        })
+    }
+}
+
+#[derive(Args)]
 struct Archive {
-    #[cfg_attr(feature = "http", arg(help = "Local file or HTTP(S) URL"))]
-    #[cfg_attr(not(feature = "http"), arg(help = "Local file"))]
+    /// Archive or index path, including enabled remote transports.
     archive: PathBuf,
     /// Ignore a local sibling .ggi and use the embedded index.
     #[arg(long)]
     embedded_only: bool,
-    /// Match an explicit remote .ggi against the HTTP(S) archive.
-    #[cfg(feature = "http")]
+    /// Match an explicit .ggi on the same transport (HTTP(S) or S3).
+    #[cfg(any(feature = "http", feature = "s3"))]
     #[arg(long, conflicts_with = "embedded_only")]
     index_url: Option<String>,
 }
@@ -53,9 +76,42 @@ fn remote_url(path: &std::path::Path) -> Option<&str> {
     })
 }
 
+fn s3_uri(path: &std::path::Path) -> Option<&str> {
+    path.to_str().filter(|v| v.starts_with("s3://"))
+}
+
+fn local_output(path: &std::path::Path) -> Result<()> {
+    if remote_url(path).is_some() || s3_uri(path).is_some() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "specify a local destination",
+        ));
+    }
+    Ok(())
+}
+
 impl Archive {
-    fn options(self, limits: Limits) -> Result<ArchiveOptions> {
-        let mut options = if let Some(url) = remote_url(&self.archive) {
+    fn options(self, limits: Limits, _aws: &Aws) -> Result<ArchiveOptions> {
+        let mut options = if let Some(uri) = s3_uri(&self.archive) {
+            #[cfg(feature = "s3")]
+            {
+                let object = gaga_app::s3::S3Uri::parse_object(uri)?;
+                let index = self
+                    .index_url
+                    .as_deref()
+                    .map(gaga_app::s3::S3Uri::parse_object)
+                    .transpose()?;
+                let client = _aws.client()?;
+                let object = client.open(&object)?;
+                let index = index.as_ref().map(|i| client.open(i)).transpose()?;
+                ArchiveOptions::s3(object, index)
+            }
+            #[cfg(not(feature = "s3"))]
+            {
+                let _ = uri;
+                return Err(Error::new(ErrorKind::Unsupported, "S3 support disabled"));
+            }
+        } else if let Some(url) = remote_url(&self.archive) {
             #[cfg(feature = "http")]
             {
                 let object = gaga_app::HttpSource::open(url)?;
@@ -72,11 +128,11 @@ impl Archive {
                 return Err(Error::new(ErrorKind::Unsupported, "HTTP support disabled"));
             }
         } else {
-            #[cfg(feature = "http")]
+            #[cfg(any(feature = "http", feature = "s3"))]
             if self.index_url.is_some() {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "--index-url requires an HTTP(S) archive",
+                    "--index-url requires a remote archive",
                 ));
             }
             ArchiveOptions::new(self.archive)
@@ -96,6 +152,20 @@ enum Policy {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show the effective AWS account and principal ARN using STS.
+    #[cfg(feature = "s3")]
+    Whoami,
+    /// Show S3 metadata without requesting object data or restoration.
+    #[cfg(feature = "s3")]
+    Head { object: String },
+    /// List S3 objects recursively under a prefix.
+    #[cfg(feature = "s3")]
+    Objects {
+        prefix: String,
+        /// Show only keys ending in .ggi.
+        #[arg(long)]
+        indexes_only: bool,
+    },
     /// Archive a file or the contents of a directory.
     Pack {
         source: PathBuf,
@@ -138,6 +208,14 @@ enum Command {
     },
 }
 
+fn safe_text(text: &str) -> String {
+    if text.chars().any(char::is_control) {
+        format!("{text:?}")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn emit(
     out: &mut impl Write,
     machine: bool,
@@ -177,6 +255,66 @@ fn run(cli: Cli) -> Result<()> {
         .map_err(|e| Error::new(ErrorKind::Unavailable, "install Ctrl+C handler").with_source(e))?;
     let mut out = io::stdout().lock();
     match cli.command {
+        #[cfg(feature = "s3")]
+        Command::Whoami => {
+            let identity = cli.aws.client()?.identity()?;
+            emit(
+                &mut out,
+                cli.json,
+                json!({"account":identity.account,"arn":identity.arn}),
+                format_args!(
+                    "{} {}",
+                    safe_text(&identity.account),
+                    safe_text(&identity.arn)
+                ),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Head { object } => {
+            let object = gaga_app::s3::S3Uri::parse_object(&object)?;
+            let info = cli.aws.client()?.head(&object)?;
+            emit(
+                &mut out,
+                cli.json,
+                json!({
+                    "size":info.size, "storage_class":info.storage_class, "etag":info.etag,
+                    "version_id":info.version_id, "restore":info.restore, "archive_id":info.archive_id,
+                    "index_sha256":info.index_sha256
+                }),
+                format_args!(
+                    "{} bytes, {}, restore header {}",
+                    info.size,
+                    safe_text(&info.storage_class),
+                    safe_text(info.restore.as_deref().unwrap_or("absent"))
+                ),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Objects {
+            prefix,
+            indexes_only,
+        } => {
+            let prefix = prefix.parse()?;
+            let token = ctx.cancellation.clone();
+            let mut progress = Progress::default();
+            cli.aws.client()?.list_objects(&prefix, &token, |object| {
+                if indexes_only && !object.key.ends_with(".ggi") {
+                    return Ok(());
+                }
+                if progress.completed_entries >= limits.max_entries {
+                    return Err(Error::new(ErrorKind::ResourceLimit, "bound listed objects"));
+                }
+                let uri = format!("s3://{}/{}", prefix.bucket(), object.key);
+                emit(
+                    &mut out,
+                    cli.json,
+                    json!({"uri":uri,"size":object.size,"storage_class":object.storage_class}),
+                    format_args!("{}", safe_text(&uri)),
+                )?;
+                progress.completed_entries += 1;
+                ctx.report(progress)
+            })
+        }
         Command::Pack {
             source,
             output,
@@ -184,6 +322,7 @@ fn run(cli: Cli) -> Result<()> {
             compression,
             max_inventory_bytes,
         } => {
+            local_output(&output)?;
             let mut options = PackOptions::new(source, output);
             options.create_external_index = index;
             options.max_inventory_bytes = max_inventory_bytes;
@@ -207,8 +346,12 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Index { archive, output } => {
-            #[cfg(feature = "http")]
-            if remote_url(&archive).is_some() && output.is_none() {
+            if let Some(path) = &output {
+                local_output(path)?;
+            }
+            let remote = (cfg!(feature = "http") && remote_url(&archive).is_some())
+                || (cfg!(feature = "s3") && s3_uri(&archive).is_some());
+            if remote && output.is_none() {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "specify -o for a remote archive",
@@ -217,10 +360,10 @@ fn run(cli: Cli) -> Result<()> {
             let options = Archive {
                 archive,
                 embedded_only: true,
-                #[cfg(feature = "http")]
+                #[cfg(any(feature = "http", feature = "s3"))]
                 index_url: None,
             }
-            .options(limits)?;
+            .options(limits, &cli.aws)?;
             let result = gaga_app::index(&options, output.as_deref(), &mut ctx)?;
             emit(
                 &mut out,
@@ -235,16 +378,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Ls { source, path } => {
             gaga_app::list(
-                &source.options(limits)?,
+                &source.options(limits, &cli.aws)?,
                 path.as_deref(),
                 &mut ctx,
                 |entry| {
                     let directory = entry.kind == EntryKind::Directory;
-                    let name = if entry.path.chars().any(char::is_control) {
-                        format!("{:?}", entry.path)
-                    } else {
-                        entry.path.clone()
-                    };
+                    let name = safe_text(&entry.path);
                     emit(
                         &mut out,
                         cli.json,
@@ -261,7 +400,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Verify { source } => {
-            let result = gaga_app::verify(&source.options(limits)?, &mut ctx)?;
+            let result = gaga_app::verify(&source.options(limits, &cli.aws)?, &mut ctx)?;
             emit(
                 &mut out,
                 cli.json,
@@ -274,7 +413,10 @@ fn run(cli: Cli) -> Result<()> {
             path,
             output,
         } => {
-            let mut options = ExtractOptions::from_archive(source.options(limits)?);
+            if let Some(path) = &output {
+                local_output(path)?;
+            }
+            let mut options = ExtractOptions::from_archive(source.options(limits, &cli.aws)?);
             options.path = path;
             if let Some(output) = output {
                 options.destination = output;
@@ -306,6 +448,17 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("gaga: {error}");
+            #[cfg(feature = "s3")]
+            if let Some(cause) = gaga_app::s3::AwsError::from_error(&error) {
+                use gaga_app::s3::AwsError;
+                return ExitCode::from(match cause {
+                    AwsError::Credentials => 9,
+                    AwsError::ExpiredSession => 10,
+                    AwsError::AccessDenied => 11,
+                    AwsError::MissingRegion => 12,
+                    AwsError::RestoreRequired => 13,
+                });
+            }
             ExitCode::from(match error.kind() {
                 ErrorKind::NotFound => 3,
                 ErrorKind::Integrity | ErrorKind::Malformed => 4,

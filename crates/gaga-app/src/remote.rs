@@ -22,6 +22,33 @@ pub(crate) fn changed() -> Error {
     Error::new(ErrorKind::SourceChanged, "remote object version changed")
 }
 
+pub(crate) fn strong(tag: &[u8]) -> bool {
+    matches!(tag, [b'"', opaque @ .., b'"']
+        if opaque.iter().all(|&b| matches!(b, b'!' | 0x23..=0x7e | 0x80..=0xff)))
+}
+
+pub(crate) fn number(s: &str) -> Option<u64> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub(crate) fn content_range(header: &str) -> Option<(Range<u64>, u64)> {
+    let (unit, rest) = header.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.split_once('/')?;
+    let (start, last) = range.split_once('-')?;
+    let (start, end, len) = (
+        number(start)?,
+        number(last)?.checked_add(1)?,
+        number(total)?,
+    );
+    (start < end && end <= len).then_some((start..end, len))
+}
+
 pub(crate) fn read_body(reader: &mut impl Read, buffer: &mut [u8], last: bool) -> Result<()> {
     reader
         .read_exact(buffer)

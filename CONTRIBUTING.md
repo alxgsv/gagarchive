@@ -63,6 +63,26 @@ cargo test --frozen --workspace --no-default-features
 Use `cargo build --frozen -p gaga-cli --no-default-features` for a local-only
 binary. Keep transport and TLS dependencies outside `gaga-core`.
 
+## S3 workflow tests
+
+The CLI enables S3 and HTTP independently by default. The application
+library exposes them as opt-in features. Exercise the S3 adapter and
+both single-transport CLI builds with the following commands.
+
+```sh
+cargo test --frozen -p gaga-app --features s3 --test s3
+cargo test --frozen -p gaga-cli --test s3
+cargo check --frozen -p gaga-cli --no-default-features --features http
+cargo check --frozen -p gaga-cli --no-default-features --features s3
+```
+
+The [loopback fixture](tests/support/s3.rs) checks request ranges,
+credential scope, version IDs and conditional headers. It does not verify
+the cryptographic signature. Tests use generated profiles and simulated
+sessions in isolated subprocesses or inject test clients. Keep AWS service
+endpoints, metadata endpoints and credential caches isolated from developer
+settings. Never print SDK errors, request authorization headers or tokens.
+
 ## Format tests
 
 Use `cargo test --frozen -p gaga-core` to exercise the

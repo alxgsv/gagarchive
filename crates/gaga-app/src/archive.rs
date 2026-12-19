@@ -14,8 +14,8 @@ pub(crate) struct Source {
     token: CancellationToken,
 }
 impl Source {
-    #[cfg(feature = "http")]
-    fn remote(file: &crate::HttpSource, token: &CancellationToken) -> Self {
+    #[cfg(any(feature = "http", feature = "s3"))]
+    fn remote(file: &(impl ByteSource + Clone + 'static), token: &CancellationToken) -> Self {
         Self {
             file: Box::new(file.clone()),
             token: token.clone(),
@@ -37,6 +37,10 @@ impl Source {
             ArchiveSource::Http { object, .. } => {
                 Ok((Self::remote(object, token), object.is_index()))
             }
+            #[cfg(feature = "s3")]
+            ArchiveSource::S3 { object, .. } => {
+                Ok((Self::remote(object, token), object.is_index()))
+            }
         }
     }
 
@@ -49,6 +53,8 @@ impl Source {
             },
             #[cfg(feature = "http")]
             ArchiveSource::Http { index, .. } => Ok(index.as_ref().map(|s| Self::remote(s, token))),
+            #[cfg(feature = "s3")]
+            ArchiveSource::S3 { index, .. } => Ok(index.as_ref().map(|s| Self::remote(s, token))),
         }
     }
 
@@ -116,8 +122,14 @@ pub(crate) fn with_reader<T>(
         Source::sibling(&options.source, token)?
     };
     let reader = if detached {
-        #[cfg(feature = "http")]
-        if matches!(options.source, ArchiveSource::Http { index: Some(_), .. }) {
+        let explicit_index = match &options.source {
+            ArchiveSource::Local(_) => false,
+            #[cfg(feature = "http")]
+            ArchiveSource::Http { index, .. } => index.is_some(),
+            #[cfg(feature = "s3")]
+            ArchiveSource::S3 { index, .. } => index.is_some(),
+        };
+        if explicit_index {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "unexpected second detached index",
@@ -148,8 +160,8 @@ pub fn index(
     let destination = match (destination, &options.source) {
         (Some(path), _) => path.to_owned(),
         (None, ArchiveSource::Local(path)) => sidecar_path(path),
-        #[cfg(feature = "http")]
-        (None, ArchiveSource::Http { .. }) => {
+        #[cfg(any(feature = "http", feature = "s3"))]
+        (None, _) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "specify a local output for the remote index",

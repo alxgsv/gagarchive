@@ -19,7 +19,7 @@ index and retrieve a known file without a full archive download.
   request before consuming the body. Redact signed URLs from diagnostics.
 - [x] Isolate range planning and cache invalidation for reuse by the S3
   adapter. Keep transport failures distinct from a missing archive entry.
-- [ ] Connect the S3 adapter to the shared range planner in
+- [x] Connect the S3 adapter to the shared range planner in
   [step 06](06-aws-access.md).
 
 ## Acceptance

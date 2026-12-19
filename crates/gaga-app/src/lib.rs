@@ -7,8 +7,10 @@ mod extract;
 pub mod http;
 mod local;
 mod pack;
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "s3"))]
 mod remote;
+#[cfg(feature = "s3")]
+pub mod s3;
 #[cfg(feature = "http")]
 pub use http::{HttpOptions, HttpSource};
 
@@ -132,6 +134,11 @@ impl PackOptions {
 #[derive(Clone, Debug)]
 pub enum ArchiveSource {
     Local(PathBuf),
+    #[cfg(feature = "s3")]
+    S3 {
+        object: s3::S3Source,
+        index: Option<s3::S3Source>,
+    },
     #[cfg(feature = "http")]
     Http {
         object: HttpSource,
@@ -163,6 +170,18 @@ impl ArchiveOptions {
     pub fn http(object: HttpSource, index: Option<HttpSource>) -> Self {
         Self {
             source: ArchiveSource::Http { object, index },
+            embedded_only: false,
+            limits: Limits::default(),
+        }
+    }
+}
+
+#[cfg(feature = "s3")]
+impl ArchiveOptions {
+    /// Use a pinned S3 object alone or pair it with an explicitly opened index.
+    pub fn s3(object: s3::S3Source, index: Option<s3::S3Source>) -> Self {
+        Self {
+            source: ArchiveSource::S3 { object, index },
             embedded_only: false,
             limits: Limits::default(),
         }

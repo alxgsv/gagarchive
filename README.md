@@ -9,8 +9,8 @@ The [version 1 format specification](docs/format-v1.md) is a draft.
 The Rust [Format API](crates/gaga-core/src/lib.rs) can write archives, browse
 detached indexes, stream individual files, and verify a complete archive.
 The Rust [Application API](crates/gaga-app/src/lib.rs) and [gaga CLI](#local-cli)
-support local archives on Unix and [remote reads over HTTP(S)](#reading-over-http).
-Native S3 support is [planned](plan/06-aws-access.md).
+support local archives on Unix and remote reads over
+[HTTP(S)](#reading-over-http) and [Amazon S3](#reading-from-amazon-s3).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust
@@ -173,6 +173,11 @@ input for packing or decoded bytes for verification and extraction.
 | 6 | Resource limit |
 | 7 | Destination already exists |
 | 8 | Source changed |
+| 9 | AWS credentials unavailable or rejected |
+| 10 | AWS reported an expired session |
+| 11 | AWS access denied |
+| 12 | Missing AWS region |
+| 13 | S3 object requires restoration |
 | 130 | Cancelled with Ctrl+C |
 
 Rust clients can call `gaga_app::pack`, `index`, `list`, `verify` and `extract`
@@ -242,6 +247,110 @@ failure before a response gets one retry, with 30-second connection,
 response-header and individual I/O timeouts. A truncated body fails the
 operation. A failed file never appears at its final extraction path.
 
+## Reading from Amazon S3
+
+The default CLI can browse a detached index while its archive is in
+Deep Archive. All S3 commands in this release are read-only. They never
+initiate restoration. Uploads are planned in [step 07](plan/07-direct-s3.md).
+
+### Choose an identity
+
+**On an AWS workload**, give the job an appropriate EC2 instance role,
+ECS task role or EKS workload identity. Run the commands without
+`--profile`. The [AWS SDK credential chain](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/credproviders.html)
+can obtain and refresh temporary credentials without a browser or an AWS
+CLI installation. Specify `--region` if the runtime does not provide one.
+
+```sh
+gaga whoami --region eu-west-1
+gaga ls s3://my-archive/archives/photos.2024.ggi --region eu-west-1
+```
+
+**On a workstation**, use a named profile. For [AWS Login](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html)
+with a recent AWS CLI v2, sign in through your browser and check the
+account and principal ARN before reading data.
+
+```sh
+aws login --profile backup
+gaga whoami --profile backup --region eu-west-1
+```
+
+For [IAM Identity Center](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html),
+configure the profile once with `aws configure sso --profile backup`.
+Run `aws sso login --profile backup` to renew a session. The SDK reads the
+cached session. Gagarchive never prompts for access keys or launches a
+browser. Local file commands do not initialize AWS clients.
+
+- `--profile backup` selects only that profile and any credential sources
+  it explicitly names. A missing or unusable profile fails the command.
+- Without `--profile`, the SDK checks environment credentials, the shared
+  profile, web identity, container credentials and EC2 instance metadata
+  in order. `AWS_PROFILE` selects the shared profile in that chain.
+  Existing environment credentials can therefore take precedence.
+- Region selection starts with `--region`, followed by `AWS_REGION`,
+  `AWS_DEFAULT_REGION`, the selected profile and EC2 instance metadata.
+
+### Find an index and extract a file
+
+These examples assume the region is configured in the profile. Supply the
+literal UTF-8 S3 key after the bucket name, preserving spaces and slashes.
+Quote the URI in your shell.
+
+```sh
+gaga objects s3://my-archive/archives/ --indexes-only --profile backup
+gaga ls s3://my-archive/archives/photos.2024.ggi 2024 --profile backup
+gaga head s3://my-archive/archives/photos.2024.gga --json --profile backup
+
+# Once the archive is readable, extract one verified file.
+gaga extract s3://my-archive/archives/photos.2024.gga 2024/birthday.jpg \
+  --index-url s3://my-archive/archives/photos.2024.ggi \
+  -o ./restored --profile backup
+```
+
+`objects` paginates the entire prefix and filters keys locally. It requires
+[`s3:ListBucket`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html).
+Reading a known `.ggi` directly skips bucket listing and never reads the
+archive. `head` retrieves metadata only. Omit `--index-url` to use the
+embedded index. `verify` reads all payloads, and `index` requires a local
+`-o` destination.
+
+The first signed range request pins the ETag and available version ID.
+Later reads use `If-Match` and request that specific version when S3
+returns a non-null version ID. Grant [`s3:GetObject` and, for versioned reads,
+`s3:GetObjectVersion`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+on the intended objects. The CLI checks an explicitly provided index
+against the archive before extraction.
+
+### S3 in Rust
+
+Enable the `s3` feature of `gaga-app`. The blocking
+[`S3Client`](crates/gaga-app/src/s3/mod.rs) accepts per-client options,
+a refreshable credential provider, a shared AWS SDK configuration or a
+configured S3 client. Use `S3Client::from_config` to include STS identity
+lookup. In an async host, run the operation on a blocking worker.
+
+```rust
+use gaga_app::{ArchiveOptions, OperationContext, s3::{AwsOptions, S3Client}};
+
+fn browse(uri: &str) -> gaga_app::Result<()> {
+    let client = S3Client::new(AwsOptions::default())?;
+    let object = client.open(&uri.parse()?)?;
+    let archive = ArchiveOptions::s3(object, None);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    gaga_app::list(&archive, None, &mut ctx, |entry| {
+        println!("{}", entry.path);
+        Ok(())
+    })?;
+    Ok(())
+}
+```
+
+Use `gaga_app::s3::AwsError::from_error(&error)` to distinguish authentication,
+authorization, region and storage-state failures. A missing archive entry
+remains `ErrorKind::NotFound`. For direct Format API use, pass the opened
+`S3Source` to `gaga_core::Reader`. See the [S3 integration tests](crates/gaga-app/tests/s3.rs).
+
 ## Storing archives in Amazon S3
 
 Keep the archive and index under the same prefix so you can find them
@@ -265,7 +374,7 @@ need to read it.
    request restoration of the **entire archive object** and wait for the
    temporary copy. Even a range read of the footer requires restoration.
 4. [Check that the index matches the archive](docs/format-v1.md#63-matching-an-external-index).
-   Then use HTTP range requests to download just the bytes needed to
+   Then use signed range requests to download just the bytes needed to
    extract and verify the file.
 
 ### Optional metadata for offline matching

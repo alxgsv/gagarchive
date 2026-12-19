@@ -1,0 +1,300 @@
+#![cfg(feature = "s3")]
+#[path = "../../../tests/support/s3.rs"]
+mod fixture;
+
+use fixture::Server;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn command(server: &Server, root: &Path) -> Command {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_gaga"));
+    cli.env_clear()
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .env("TMPDIR", root)
+        .env("HOME", root)
+        .env("AWS_SHARED_CREDENTIALS_FILE", root.join("credentials"))
+        .env("AWS_CONFIG_FILE", root.join("config"))
+        .env("AWS_LOGIN_CACHE_DIRECTORY", root.join("login"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_REGION", "us-west-2")
+        .env("AWS_MAX_ATTEMPTS", "1")
+        .env("AWS_ENDPOINT_URL", server.url());
+    cli
+}
+
+fn env_keys(command: &mut Command) -> &mut Command {
+    command
+        .env("AWS_ACCESS_KEY_ID", "ENVKEY")
+        .env("AWS_SECRET_ACCESS_KEY", "fixtureOnlySecret")
+}
+
+fn run(command: &mut Command, args: &[&str], expected: i32) -> String {
+    let output = command.args(args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for s in [&stdout, &stderr] {
+        assert!(
+            !s.contains("fixtureOnly") && !s.contains("Authorization") && !s.contains("ENVKEY")
+        );
+    }
+    assert_eq!(output.status.code(), Some(expected), "{args:?} {stderr}");
+    if expected == 0 { stdout } else { stderr }
+}
+
+#[test]
+fn automatic_role_works_without_home_or_aws_cli() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let out = run(
+        command(&server, root.path()).env_remove("HOME").env(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            format!("{}/role", server.url()),
+        ),
+        &["ls", "s3://photos/album.ggi"],
+        0,
+    );
+    assert_eq!(out, "a\n");
+    let trace = server.trace();
+    assert_eq!(trace[0].path, "/role");
+    assert_eq!(trace.len(), 4);
+    for request in &trace[1..] {
+        assert_eq!(request.principal, "ROLEKEY");
+        assert_eq!(request.method, "GET");
+        assert!(request.path.contains("album.ggi"));
+    }
+}
+
+#[test]
+fn explicit_profile_never_falls_through_to_environment_and_region_can_be_overridden() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("credentials"),
+        "[backup]\naws_access_key_id=PROFILEKEY\naws_secret_access_key=fixtureOnlySecret\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("config"),
+        "[profile backup]\nregion=us-east-2\n",
+    )
+    .unwrap();
+    let mut explicit = command(&server, root.path());
+    let args = [
+        "ls",
+        "s3://photos/album.ggi",
+        "--profile",
+        "backup",
+        "--region",
+        "eu-west-1",
+    ];
+    run(env_keys(&mut explicit), &args, 0);
+    let trace = server.trace();
+    assert_eq!(trace[0].principal, "PROFILEKEY");
+    assert_eq!(trace[0].region, "eu-west-1");
+    let mut automatic = command(&server, root.path());
+    run(
+        env_keys(&mut automatic).env("AWS_PROFILE", "backup"),
+        &args[..2],
+        0,
+    );
+    let requests = server.trace();
+    assert_eq!(requests[trace.len()].principal, "ENVKEY");
+    assert_eq!(requests[trace.len()].region, "us-west-2");
+    let missing = run(
+        env_keys(&mut command(&server, root.path())),
+        &["ls", "s3://photos/album.ggi", "--profile", "absent"],
+        9,
+    );
+    assert!(missing.contains("profile"));
+    assert_eq!(server.trace().len(), requests.len());
+}
+
+#[test]
+fn missing_identity_and_region_are_actionable_without_prompting() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let args = ["ls", "s3://photos/album.ggi"];
+    assert!(run(&mut command(&server, root.path()), &args, 9).contains("aws login"));
+    assert!(
+        run(
+            command(&server, root.path()).env_remove("AWS_REGION"),
+            &args,
+            12
+        )
+        .contains("--region")
+    );
+    std::fs::write(root.path().join("config"),"[profile console]\nlogin_session = arn:aws:iam::123456789012:user/test\n[profile corp]\nsso_start_url = https://example.invalid/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=Test\n").unwrap();
+    for profile in ["console", "corp"] {
+        let message = run(
+            env_keys(&mut command(&server, root.path())),
+            &["ls", "s3://photos/album.ggi", "--profile", profile],
+            9,
+        );
+        assert!(message.contains("aws login") && message.contains("aws sso login"));
+    }
+    assert!(server.trace().is_empty());
+}
+
+#[test]
+fn identity_metadata_listing_and_extraction_are_distinct_operations() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let invoke =
+        |args: &[&str], code| run(env_keys(&mut command(&server, root.path())), args, code);
+    assert!(invoke(&["whoami", "--json"], 0).contains("assumed-role/Backup/host"));
+    assert!(invoke(&["head", "s3://photos/cold.gga", "--json"], 0).contains("DEEP_ARCHIVE"));
+    assert_eq!(
+        invoke(&["objects", "s3://photos/photos/", "--indexes-only"], 0),
+        "s3://photos/photos/nested/two.ggi\n"
+    );
+    invoke(
+        &[
+            "extract",
+            "s3://photos/album.gga",
+            "a",
+            "--index-url",
+            "s3://photos/album.ggi",
+        ],
+        0,
+    );
+    assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"abc");
+    for (name, code) in [
+        ("expired", 10),
+        ("denied", 11),
+        ("cold", 13),
+        ("changed", 8),
+    ] {
+        invoke(&["ls", &format!("s3://photos/{name}.gga")], code);
+    }
+    assert_eq!(
+        server.trace().iter().filter(|r| r.method == "POST").count(),
+        1
+    );
+}
+
+#[test]
+fn local_commands_ignore_aws_configuration_and_make_no_requests() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a"), "abc").unwrap();
+    for args in [vec!["pack", "a", "-o", "a.gga"], vec!["verify", "a.gga"]] {
+        run(
+            command(&server, root.path())
+                .env_remove("AWS_REGION")
+                .env(
+                    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                    format!("{}/role", server.url()),
+                )
+                .arg("--profile")
+                .arg("missing"),
+            &args,
+            0,
+        );
+    }
+    assert!(server.trace().is_empty());
+}
+
+#[test]
+fn automatic_ec2_role_uses_imdsv2_without_a_profile() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    run(
+        command(&server, root.path())
+            .env_remove("HOME")
+            .env("AWS_EC2_METADATA_DISABLED", "false")
+            .env("AWS_EC2_METADATA_SERVICE_ENDPOINT", server.url()),
+        &["ls", "s3://photos/album.ggi"],
+        0,
+    );
+    let trace = server.trace();
+    assert_eq!(trace[0].path, "/latest/api/token");
+    assert_eq!(trace.last().unwrap().principal, "ROLEKEY");
+}
+
+#[test]
+fn web_identity_exchanges_projected_token_with_test_sts() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("web-token");
+    std::fs::write(&file, "fixtureOnlyProjectedToken").unwrap();
+    run(
+        command(&server, root.path())
+            .env_remove("HOME")
+            .env("AWS_WEB_IDENTITY_TOKEN_FILE", &file)
+            .env("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/backup")
+            .env("AWS_ENDPOINT_URL_STS", server.url()),
+        &["ls", "s3://photos/album.ggi"],
+        0,
+    );
+    let trace = server.trace();
+    assert_eq!(trace[0].principal, "web");
+    assert_eq!(trace.last().unwrap().principal, "WEBKEY");
+}
+
+#[test]
+fn sdk_reads_existing_login_and_identity_center_sessions() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("config"),"[profile console]\nlogin_session = arn:aws:iam::123456789012:user/test\n[profile corp]\nsso_start_url = https://example.invalid/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=Test\n").unwrap();
+    let login = root.path().join("login");
+    std::fs::create_dir(&login).unwrap();
+    // SDK cache names are hashes of the fixture login ARN and SSO start URL.
+    std::fs::write(login.join("e966c749d7184c033661a9be5f6ffb76c392810e2c19e60c327801d171bd98b8.json"),
+        br#"{"accessToken":{"accessKeyId":"LOGINKEY","secretAccessKey":"fixtureOnlySecret","sessionToken":"fixtureOnlyToken","accountId":"123456789012","expiresAt":"2099-01-01T00:00:00Z"},"clientId":"fixture","dpopKey":"fixtureOnly","refreshToken":"fixtureOnly"}"#).unwrap();
+    sso_cache(root.path());
+    for (profile, key) in [("console", "LOGINKEY"), ("corp", "SSOKEY")] {
+        run(
+            env_keys(&mut command(&server, root.path())).env("AWS_ENDPOINT_URL_SSO", server.url()),
+            &["ls", "s3://photos/album.ggi", "--profile", profile],
+            0,
+        );
+        assert_eq!(server.trace().last().unwrap().principal, key);
+    }
+}
+
+#[test]
+fn object_keys_checked_before_resolving_credentials_or_opening_archive() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    for args in [["head", "s3://photos"], ["ls", "s3://photos/"]] {
+        run(
+            command(&server, root.path()).env_remove("AWS_REGION"),
+            &args,
+            5,
+        );
+    }
+    run(
+        env_keys(&mut command(&server, root.path())),
+        &[
+            "extract",
+            "s3://photos/a.gga",
+            "a",
+            "--index-url",
+            "s3://photos/",
+        ],
+        5,
+    );
+    assert!(server.trace().is_empty());
+}
+
+fn sso_cache(root: &Path) {
+    let sso = root.join(".aws/sso/cache");
+    std::fs::create_dir_all(&sso).unwrap();
+    std::fs::write(sso.join("1a456e1a50f672d76dbb7e005eadd369d967380a.json"),
+        br#"{"accessToken":"fixtureOnlyToken","expiresAt":"2099-01-01T00:00:00Z","region":"us-east-1","startUrl":"https://example.invalid/start"}"#).unwrap();
+}
+
+#[test]
+fn explicit_profile_respects_retry_limit_during_sso_lookup() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    sso_cache(root.path());
+    std::fs::write(root.path().join("config"),"[profile corp]\nsso_start_url=https://example.invalid/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=RetryRole\n").unwrap();
+    run(
+        command(&server, root.path()).env("AWS_ENDPOINT_URL_SSO", server.url()),
+        &["ls", "s3://photos/a.ggi", "--profile", "corp"],
+        9,
+    );
+    assert_eq!(server.trace().len(), 1);
+}

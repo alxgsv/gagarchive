@@ -29,5 +29,7 @@ jobs:
       - run: cargo build --frozen --workspace
       - run: cargo test --frozen --workspace
       - run: cargo test --frozen --workspace --no-default-features
+      - run: cargo check --frozen -p gaga-cli --no-default-features --features http
+      - run: cargo check --frozen -p gaga-cli --no-default-features --features s3
       - run: cargo run --frozen -p gaga-core --example read
       - run: cargo run --frozen -p gaga-core --example write

@@ -16,5 +16,20 @@ tempfile = "3"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 
+futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
+aws-config = { version = "1", features = ["credentials-login", "sso"], optional = true }
+aws-credential-types = { version = "1", optional = true }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "rustls"], optional = true }
+aws-sdk-sts = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time"], optional = true }
+
 [features]
 http = ["dep:ureq"]
+s3 = [
+    "dep:futures-lite",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-sdk-s3",
+    "dep:aws-sdk-sts",
+    "dep:tokio",
+]

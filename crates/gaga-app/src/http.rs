@@ -1,7 +1,9 @@
 //! Synchronous HTTP(S) byte source for the format reader. Each open pins
 //! one URL and strong ETag. Clones reuse that version and its metadata.
 
-use crate::remote::{Body, Remote, Transport, changed, read_body, unavailable};
+use crate::remote::{
+    Body, Remote, Transport, changed, content_range, number, read_body, strong, unavailable,
+};
 use crate::{Error, ErrorKind, Result};
 use gaga_core::ByteSource;
 use std::fmt;
@@ -63,33 +65,6 @@ fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a H
     Ok(first)
 }
 
-fn strong(tag: &HeaderValue) -> bool {
-    matches!(tag.as_bytes(), [b'"', opaque @ .., b'"']
-        if opaque.iter().all(|&b| matches!(b, b'!' | 0x23..=0x7e | 0x80..=0xff)))
-}
-
-fn number(s: &str) -> Option<u64> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn content_range(header: &str) -> Option<(Range<u64>, u64)> {
-    let (unit, rest) = header.split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    let (range, total) = rest.split_once('/')?;
-    let (start, last) = range.split_once('-')?;
-    let (start, end, len) = (
-        number(start)?,
-        number(last)?.checked_add(1)?,
-        number(total)?,
-    );
-    (start < end && end <= len).then_some((start..end, len))
-}
-
 enum Request<'a> {
     Suffix(usize),
     Exact(&'a Pinned, Range<u64>),
@@ -133,7 +108,7 @@ impl Client {
                 _ => return Err(unavailable("expected HTTP 206 Partial Content")),
             }
             let headers = response.headers();
-            let tag = single(headers, "etag")?.filter(|tag| strong(tag));
+            let tag = single(headers, "etag")?.filter(|tag| strong(tag.as_bytes()));
             if let Request::Exact(pin, _) = &request
                 && tag != Some(&pin.etag)
             {
