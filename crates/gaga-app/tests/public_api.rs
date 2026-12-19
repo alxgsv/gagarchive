@@ -6,7 +6,7 @@ use gaga_core::{Error, Footer, ObjectKind, ReadOptions};
 
 #[test]
 fn application_preserves_format_errors_and_their_causes() {
-    let options = ReadOptions { max_root_bytes: 63 };
+    let options = ReadOptions::new(63);
     let index = include_bytes!("../../../tests/vectors/empty.ggi");
     let result: gaga_app::Result<Footer> =
         Footer::read(&index[..], ObjectKind::ExternalIndex, options);

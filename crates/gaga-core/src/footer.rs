@@ -2,7 +2,7 @@ use crate::{ByteSource, Error, ErrorKind, Result};
 
 const MIN_OBJECT_SIZE: u64 = 136;
 
-fn check_object_len(len: u64) -> Result<()> {
+pub(crate) fn check_object_len(len: u64) -> Result<()> {
     if len < MIN_OBJECT_SIZE {
         return Err(Error::new(
             ErrorKind::Malformed,
@@ -22,6 +22,26 @@ pub enum ObjectKind {
 pub struct ReadOptions {
     /// Local cap on the encoded root, independent of the v1 size constraints.
     pub max_root_bytes: u64,
+    /// Total decoded bytes per read or full validation.
+    pub max_output_bytes: u64,
+    /// Cumulative directory path bytes retained during full validation.
+    pub max_directory_bytes: u64,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self::new(64 << 20)
+    }
+}
+
+impl ReadOptions {
+    pub const fn new(max_root_bytes: u64) -> Self {
+        Self {
+            max_root_bytes,
+            max_output_bytes: 16 << 40,
+            max_directory_bytes: 64 << 20,
+        }
+    }
 }
 
 /// A structurally checked v1 footer. The root digest still needs verification.

@@ -22,11 +22,10 @@ jobs:
       - name: Check format library dependency boundary
         shell: bash
         run: |
-          tree=$(cargo tree --frozen -p gaga-core --all-features --target all --edges normal,build)
-          echo "$tree"
-          # Step 01 has no production dependencies. Review additions when
-          # introducing codecs and digests, keeping application adapters out.
-          test "$(printf '%s\n' "$tree" | wc -l)" -eq 1
+          cargo tree --frozen -p gaga-core --all-features --target all \
+            --edges normal,build --prefix none --format '{p}' \
+            | cut -d ' ' -f 1 | LC_ALL=C sort -u | diff -u .github/core-dependencies.txt -
       - run: cargo clippy --frozen --workspace --all-targets -- -D warnings
       - run: cargo build --frozen --workspace
       - run: cargo test --frozen --workspace
+      - run: cargo run --frozen -p gaga-core --example read

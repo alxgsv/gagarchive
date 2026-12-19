@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 
 use gaga_core::{ByteSource, Error, ErrorKind, Result};
@@ -8,7 +8,7 @@ pub struct RecordingSource<'a> {
     len: u64,
     suffix: &'a [u8],
     pub requests: RefCell<Vec<(u64, usize)>>,
-    pub short_read: bool,
+    pub short_read: Cell<bool>,
 }
 
 impl<'a> RecordingSource<'a> {
@@ -18,7 +18,7 @@ impl<'a> RecordingSource<'a> {
             len,
             suffix,
             requests: RefCell::default(),
-            short_read: false,
+            short_read: Cell::new(false),
         }
     }
 }
@@ -40,7 +40,7 @@ impl ByteSource for RecordingSource<'_> {
             .get(start..)
             .and_then(|tail| tail.get(..buffer.len()))
             .expect("read past supplied suffix");
-        if self.short_read && !bytes.is_empty() {
+        if self.short_read.get() && !bytes.is_empty() {
             let n = bytes.len() - 1;
             buffer[..n].copy_from_slice(&bytes[..n]);
             return Err(Error::new(ErrorKind::Unavailable, "read fixture")

@@ -4,9 +4,7 @@ use gaga_core::{ByteSource, ErrorKind, Footer, ObjectKind, ReadOptions};
 use sha2::{Digest, Sha256};
 use support::{RecordingSource, fixture, manifest};
 
-const OPTIONS: ReadOptions = ReadOptions {
-    max_root_bytes: 1 << 20,
-};
+const OPTIONS: ReadOptions = ReadOptions::new(1 << 20);
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -122,8 +120,8 @@ fn oversized_root_is_rejected_from_the_footer_alone() {
 #[test]
 fn short_read_is_unavailable_even_if_the_prefix_looks_valid() {
     let index = fixture("single.ggi");
-    let mut source = RecordingSource::new(index.byte_len(), &index);
-    source.short_read = true;
+    let source = RecordingSource::new(index.byte_len(), &index);
+    source.short_read.set(true);
     let error = Footer::read(&source, ObjectKind::ExternalIndex, OPTIONS).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     assert_eq!(*source.requests.borrow(), [(202, 64)]);
@@ -134,4 +132,178 @@ fn short_read_is_unavailable_even_if_the_prefix_looks_valid() {
 fn out_of_range_request_cannot_wrap_back_into_the_suffix() {
     let source = RecordingSource::new(1, &[0]);
     source.read_exact_at(1 << 32, &mut [0]).unwrap();
+}
+
+use gaga_core::{Codec, EntryKind, Pairing, Reader};
+
+#[test]
+fn read_every_valid_archive_index_and_pair() {
+    for (name, expected) in manifest().valid {
+        let archive = fixture(&format!("{name}.gga"));
+        let index = fixture(&format!("{name}.ggi"));
+        let embedded = Reader::open(&archive[..], OPTIONS).unwrap();
+        let offline = Reader::open_index(&index[..], OPTIONS).unwrap();
+        let pair = Reader::open_pair(&archive[..], &index[..], OPTIONS).unwrap();
+        assert_eq!(embedded.pairing(), Pairing::Embedded);
+        assert_eq!(offline.pairing(), Pairing::Unchecked);
+        assert_eq!(pair.pairing(), Pairing::Matched);
+        assert_eq!(offline.verify().unwrap_err().kind(), ErrorKind::Unavailable);
+        assert_eq!(
+            offline.read_to("a", &mut Vec::new()).unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+        embedded.verify().unwrap_or_else(|e| panic!("{name}: {e}"));
+        pair.verify().unwrap();
+        for reader in [&embedded, &offline, &pair] {
+            let info = reader.info();
+            assert_eq!(info.archive_size, expected.archive_size);
+            assert_eq!(info.index_size, expected.index_size);
+            assert_eq!(
+                hex::encode(info.archive_id),
+                expected.archive_id.replace('-', "")
+            );
+            assert_eq!(
+                info.page_count,
+                expected.entries.last().map_or(0, |e| e.page)
+            );
+            assert_eq!(info.entry_count, expected.entries.len() as u64);
+            let listing = reader
+                .entries("")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(listing.len(), expected.entries.len());
+            for (entry, item) in listing.iter().zip(&expected.entries) {
+                let path = item.path();
+                assert_eq!(entry.path, path);
+                assert_eq!(entry, &reader.lookup(&path).unwrap());
+                assert_eq!(
+                    entry.kind,
+                    if item.kind == 0 {
+                        EntryKind::File
+                    } else {
+                        EntryKind::Directory
+                    }
+                );
+                assert_eq!(
+                    entry.codec,
+                    if item.codec == 0 {
+                        Codec::Store
+                    } else {
+                        Codec::Zstandard
+                    }
+                );
+                assert_eq!(entry.mode.unwrap_or(u16::MAX), item.mode);
+                assert_eq!(entry.mtime_ns.unwrap_or(i64::MIN), item.timestamp());
+                assert_eq!(entry.data_offset, item.data_offset);
+                assert_eq!(entry.original_size, item.original_size);
+                assert_eq!(entry.stored_size, item.stored_size);
+                assert_eq!(hex::encode(entry.content_digest), item.content_digest);
+                if reader.pairing() != Pairing::Unchecked
+                    && let Some(data) = &item.data_hex
+                {
+                    let mut buffer = Vec::new();
+                    reader.read_to(&path, &mut buffer).unwrap();
+                    assert_eq!(&hex::encode(buffer), data);
+                }
+            }
+            for (dir, paths) in &expected.subtrees {
+                let children: Vec<_> = reader
+                    .entries(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path)
+                    .collect();
+                assert_eq!(&children, paths);
+            }
+            for path in &expected.absent {
+                assert_eq!(reader.lookup(path).unwrap_err().kind(), ErrorKind::NotFound);
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_all_invalid_archives_with_specific_categories() {
+    for (name, case) in manifest().invalid {
+        let archive = fixture(&format!("invalid/{name}.gga"));
+        let result = Reader::open(&archive[..], OPTIONS).and_then(|reader| reader.verify());
+        let expected = match name.as_str() {
+            "uuid" | "content" | "page" | "root" | "footer" | "checksum" => ErrorKind::Integrity,
+            _ => ErrorKind::Malformed,
+        };
+        assert_eq!(
+            result.unwrap_err().kind(),
+            expected,
+            "{name}: {}",
+            case.reject
+        );
+    }
+}
+
+#[test]
+fn reject_pairs_and_invalid_records_after_a_lookup_hit() {
+    let cases = manifest();
+    for [archive, index] in cases.reject_pairs {
+        let bytes = fixture(&archive);
+        let sidecar = fixture(&index);
+        let expected = if matches!(archive.as_str(), "invalid/uuid.gga" | "invalid/footer.gga") {
+            ErrorKind::Integrity
+        } else {
+            ErrorKind::Malformed
+        };
+        let result = Reader::open_pair(&bytes[..], &sidecar[..], OPTIONS);
+        assert_eq!(result.err().unwrap().kind(), expected, "{archive}");
+    }
+    let lookup = cases.reject_lookup;
+    let archive = fixture(&lookup.archive);
+    let reader = Reader::open(&archive[..], OPTIONS).unwrap();
+    assert_eq!(
+        reader.lookup(&lookup.path).unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
+}
+
+#[test]
+fn lookup_reads_only_the_candidate_page_and_no_empty_payload() {
+    let archive = fixture("multipage.gga");
+    let source = RecordingSource::new(archive.byte_len(), &archive);
+    let reader = Reader::open(&source, OPTIONS).unwrap();
+    source.requests.borrow_mut().clear();
+    assert_eq!(reader.lookup("p/x").unwrap().path, "p/x");
+    // Header + 3 payload bytes + marker + first page ("p", "p-").
+    assert_eq!(*source.requests.borrow(), [(32 + 3 + 8 + 73 + 74, 75)]);
+    source.requests.borrow_mut().clear();
+    reader.read_to("q", &mut Vec::new()).unwrap();
+    assert_eq!(
+        *source.requests.borrow(),
+        [(32 + 3 + 8 + 73 + 74 + 75, 148)]
+    );
+}
+
+#[test]
+fn oversized_root_and_failed_page_reads_cannot_look_empty() {
+    let case = manifest().oversized_root;
+    let suffix = hex::decode(case.footer_hex).unwrap();
+    let len = case.index_size.parse().unwrap();
+    let source = RecordingSource::new(len, &suffix);
+    assert_eq!(
+        Reader::open_index(&source, OPTIONS).err().unwrap().kind(),
+        ErrorKind::Malformed
+    );
+    assert_eq!(*source.requests.borrow(), [(len - 64, 64)]);
+
+    let index = fixture("single.ggi");
+    let source = RecordingSource::new(index.byte_len(), &index);
+    let reader = Reader::open_index(&source, OPTIONS).unwrap();
+    source.short_read.set(true);
+    let mut entries = reader.entries("").unwrap();
+    assert_eq!(
+        entries.next().unwrap().unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+    assert!(entries.next().is_none());
+    assert_eq!(
+        reader.lookup("a").unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
 }

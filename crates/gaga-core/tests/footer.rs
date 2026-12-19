@@ -1,7 +1,7 @@
 use gaga_core::{ByteSource, ErrorKind, Footer, ObjectKind, ReadOptions};
 
 const EMPTY: &[u8] = include_bytes!("../../../tests/vectors/empty.ggi");
-const OPTIONS: ReadOptions = ReadOptions { max_root_bytes: 64 };
+const OPTIONS: ReadOptions = ReadOptions::new(64);
 
 #[test]
 fn suffix_parser_rejects_invalid_fields_before_applying_local_limits() {
@@ -20,7 +20,7 @@ fn suffix_parser_rejects_invalid_fields_before_applying_local_limits() {
             &bytes,
             EMPTY.byte_len(),
             ObjectKind::ExternalIndex,
-            ReadOptions { max_root_bytes: 0 },
+            ReadOptions::new(0),
         )
         .unwrap_err();
         assert_eq!(error.kind(), expected, "offset {offset}");

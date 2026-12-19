@@ -6,10 +6,36 @@ without downloading the whole archive. Each file is stored as-is or
 compressed independently with Zstandard.
 
 The [version 1 format specification](docs/format-v1.md) is a draft.
-The Rust workspace includes the first library interfaces, a v1 footer
-reader and a test harness. See [CONTRIBUTING.md](CONTRIBUTING.md) for
-build instructions and the [implementation plan](plan/01-workspace.md)
-for upcoming archive operations.
+The Rust [Format API](crates/gaga-core/src/lib.rs) can browse archives and
+detached indexes, stream individual files, and verify a complete archive.
+Writing archives and CLI commands are still [planned](plan/01-workspace.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
+
+## Reading an archive in Rust
+
+Run the [in-memory example](crates/gaga-core/examples/read.rs) with
+`cargo run -p gaga-core --example read`. A caller with a file handle can use
+the same API through `FileSource`.
+
+```rust
+use gaga_core::{FileSource, Reader, ReadOptions};
+use std::fs::File;
+
+fn read_photo(file: File) -> gaga_core::Result<Vec<u8>> {
+    let source = FileSource::new(file)?;
+    let options = ReadOptions { max_output_bytes: 64 << 20, ..Default::default() };
+    let reader = Reader::open(&source, options)?;
+    let mut photo = Vec::new();
+    reader.read_to("2024/birthday.jpg", &mut photo)?;
+    Ok(photo)
+}
+```
+
+Use `Reader::open_index` to browse a detached index with `entries("")` or
+`lookup(path)`. Use `Reader::open_pair` when both objects are available.
+Keep sources immutable for the reader's lifetime. For large files, stream
+to a temporary destination and publish it only after `read_to` succeeds.
+A checksum failure can occur after the last byte has been written.
 
 ## Testing an implementation
 
