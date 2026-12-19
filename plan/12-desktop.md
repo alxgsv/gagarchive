@@ -37,6 +37,22 @@ return later to browse or recover a file without using the terminal.
 - [x] List local `PackJobs` from the shared CLI job store in a Jobs panel.
   Show phase, running state and durable progress; pause, resume and cancel
   jobs; refresh while workers run.
+- [x] Enable the `gaga-app` `s3` feature in the desktop workspace only.
+  Open explicit `s3://bucket/key.gga` and `s3://bucket/key.ggi` locations
+  through the **Open S3…** panel, file menu and shortcut. Pass optional AWS
+  profile and region references through native `AwsOptions` and the SDK
+  environment; keep credentials in the native provider and out of the UI
+  and plaintext settings. Browse and filter pinned S3 archives and detached
+  indexes. Detached S3 indexes remain browsing-only, and extraction uses
+  checked Application API pairing that rechecks identity before writing.
+  Opening S3 locations never requests restoration.
+- [x] List S3 `UploadJobs` from the shared job store alongside local
+  `PackJobs` in the Jobs panel. Show kind (`upload` or `s3-pack`), phase,
+  running, idle or paused state, confirmed bytes and exact or estimated
+  archive size. Pause, resume and cancel through `UploadJobs`; build each
+  native `S3Client` from the job's saved AWS profile and region hints, and
+  report ownership conflicts, missing uploads and changed sources without
+  exposing credentials.
 
 See the [walkthrough](../README.md#desktop-preview) and
 [checks](../CONTRIBUTING.md#desktop-preview). The current preview keeps
@@ -46,19 +62,19 @@ deferred until after the first release.
 
 ## Remaining work
 
-- [ ] Connect S3 commands to the Application API. Keep credentials in the
-  native provider. Share AWS profiles and job storage with the CLI.
-- [ ] Accept explicit S3 URIs. If the UI needs saved
-  locations, store names, paths or prefixes, regions and profile references
-  separately from [cross-archive search](10-catalog.md). Resolve each
-  location before starting a job and pin its destination.
+- [ ] Connect S3 restore commands to the Application API. Keep credentials
+  in the native provider. Share AWS profiles with the CLI.
+- [ ] If the UI adds saved S3 locations, store names, paths or prefixes,
+  regions and profile references separately from
+  [cross-archive search](10-catalog.md). Resolve each location before
+  starting a job and pin its destination.
 - [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
   pause, resume, cancel, setup, and restore methods used by headless callers.
   Keep retries, safe extraction, and SQLite access in the libraries.
 - [ ] Support choosing S3 output and reviewing full storage estimates before
   creation. Local creation already warns about temporary staging space.
-- [ ] Show confirmed bytes and retry state for S3 jobs separately. Explain
-  when source changes or expired credentials require attention.
+- [ ] Show persisted retry/error state for S3 jobs when the library exposes
+  it, separate from transient action errors.
 - [ ] Preview available content and support multiple selections for
   cold files. For cold files, show the whole archive size,
   selected file size, tier and expiration. Require an explicit restore action.

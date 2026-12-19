@@ -42,12 +42,27 @@ the app adds the `.gga` extension when it is missing, shows live entry and
 byte progress, and opens the result when it finishes. Resumable creation
 writes checkpoints to the shared job store, so pausing keeps the job in
 **Jobs**. Dropping a folder also starts this flow. Use **⌘O** or **Open…**
-to browse an existing archive or index.
+to browse an existing local archive or index.
 
-Use **⌘J** or **Jobs…** to inspect local resumable packing jobs from the
-shared CLI and desktop job store. The panel lists phase, running state and
-durable progress and lets you pause running jobs, or resume or cancel idle
-jobs.
+Use **⇧⌘O**, **Open S3…** or **File > Open S3 Location…** to open an
+explicit `s3://bucket/key.gga` archive or `s3://bucket/key.ggi` detached
+index. Optionally enter an AWS profile and region; leave them blank to use
+`AWS_PROFILE`, `AWS_REGION`, the shared AWS profile and the SDK provider
+chain. Credentials stay in the native AWS SDK provider and are never stored
+in the app or its settings. The app pins the selected S3 object version,
+filters its paths like a local archive, and uses checked extraction that
+rechecks identity and pairing. A detached `.ggi` index is browsing-only.
+Opening an S3 location never requests restoration; use its `.ggi` to browse
+a cold archive in the desktop preview.
+
+Use **⌘J** or **Jobs…** to inspect local resumable packing jobs and S3
+`upload` / `s3-pack` jobs from the shared CLI and desktop job store. The
+panel lists each job's kind, phase, running/idle/paused state, confirmed
+bytes and exact or estimated archive size. Pause running jobs, or resume or
+cancel idle jobs. S3 resume and cancel use the native AWS SDK with the
+job's saved profile and region hints; credentials stay in the native
+provider. Ownership conflicts and missing multipart uploads report
+actionable errors.
 
 Use **⌘F** to filter by a substring of the full path, then **↓** or
 **Enter** to focus the results. Use the arrow keys to select a file or
@@ -62,9 +77,11 @@ Extraction preserves relative paths and refuses to overwrite existing
 files. After cancellation or failure, previously extracted files remain.
 
 This preview keeps one listing in memory, up to 100,000 entries and
-16 MiB of UTF-8 path names. It needs no catalog, CLI installation or AWS
-credentials. Use the [CLI](#local-cli) for larger listings, globs, direct
-S3 packing and restore operations.
+16 MiB of UTF-8 path names. Local browsing needs no catalog, CLI
+installation or AWS credentials; S3 locations use the native AWS SDK and
+your configured profile or environment. Use the [CLI](#local-cli) for
+larger listings, globs, creating S3 jobs, direct S3 packing and restore
+operations.
 
 ## Writing an archive in Rust
 

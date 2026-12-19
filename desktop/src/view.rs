@@ -1,5 +1,5 @@
 use super::{Busy, Compression, Desktop, JobAction, JobsView, Pairing, Request, Row};
-use gaga_app::{JobPhase, PackJobStatus};
+use gaga_app::{JobPhase, PackJobStatus, s3::JobStatus as UploadJobStatus};
 use gpui_kit::{
     assets::IconName,
     base::Selectable as _,
@@ -88,6 +88,75 @@ pub(super) fn job_controls(
     (can_pause, can_resume, can_cancel)
 }
 
+fn s3_pause_phase(phase: JobPhase) -> bool {
+    matches!(
+        phase,
+        JobPhase::Writing | JobPhase::Staging | JobPhase::Completing | JobPhase::Publishing
+    )
+}
+
+pub(super) fn s3_job_controls(
+    job: &UploadJobStatus,
+    resuming: bool,
+    pending: bool,
+) -> (bool, bool, bool) {
+    let can_pause = job.running && s3_pause_phase(job.phase) && !job.pause_requested && !pending;
+    let can_resume = !job.running
+        && !resuming
+        && !pending
+        && matches!(
+            job.phase,
+            JobPhase::Writing
+                | JobPhase::Staging
+                | JobPhase::Completing
+                | JobPhase::Publishing
+                | JobPhase::Cleanup
+        );
+    let can_cancel = !job.running
+        && !resuming
+        && !pending
+        && matches!(
+            job.phase,
+            JobPhase::Writing | JobPhase::Staging | JobPhase::Cancelling
+        );
+    (can_pause, can_resume, can_cancel)
+}
+
+pub(super) fn s3_job_kind(job: &UploadJobStatus) -> &'static str {
+    if job.direct_pack { "s3-pack" } else { "upload" }
+}
+
+pub(super) fn s3_job_status(job: &UploadJobStatus, resuming: bool) -> &'static str {
+    if resuming && !job.running {
+        "starting"
+    } else if job.running {
+        "running"
+    } else if job.pause_requested && s3_pause_phase(job.phase) {
+        "paused"
+    } else {
+        "idle"
+    }
+}
+
+pub(super) fn s3_job_progress(job: &UploadJobStatus) -> String {
+    let confirmed = bytes(job.confirmed_bytes);
+    let archive = bytes(job.archive_bytes);
+    if job.archive_bytes_estimated {
+        format!("{confirmed} confirmed · estimated archive ≤ {archive}")
+    } else {
+        format!("{confirmed} confirmed · archive {archive}")
+    }
+}
+
+fn s3_aws_hint(job: &UploadJobStatus) -> String {
+    match (&job.aws.profile, &job.aws.region) {
+        (Some(profile), Some(region)) => format!("profile {profile} · region {region}"),
+        (Some(profile), None) => format!("profile {profile}"),
+        (None, Some(region)) => format!("region {region}"),
+        (None, None) => "AWS environment defaults".into(),
+    }
+}
+
 pub(super) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
@@ -132,6 +201,12 @@ impl Desktop {
         Button::new("open")
             .disabled(self.is_locked())
             .on_click(cx.listener(|this, _, window, cx| this.choose(Request::Open, window, cx)))
+    }
+
+    fn s3_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("open-s3")
+            .disabled(self.is_locked())
+            .on_click(cx.listener(|this, _, window, cx| this.open_s3_panel(window, cx)))
     }
 
     fn new_archive_button(&self, cx: &Context<Self>) -> Button {
@@ -390,6 +465,166 @@ impl Desktop {
             .into_any_element()
     }
 
+    fn s3_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(panel) = &self.s3_open else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let busy = self.busy.is_some();
+        v_flex()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(black().opacity(0.15))
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("s3-panel")
+                    .w(px(440.))
+                    .max_h(px(520.))
+                    .overflow_y_scroll()
+                    .p_5()
+                    .gap_4()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Open S3 Location"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "Open an explicit .gga archive or .ggi index. \
+                                         Credentials stay in the native AWS provider.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("S3 location"),
+                            )
+                            .child(
+                                Input::new(&self.s3_uri)
+                                    .id("s3-uri")
+                                    .aria_label("S3 location")
+                                    .small()
+                                    .h(px(27.))
+                                    .disabled(busy),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Example: s3://my-archive/archives/photos.2024.gga"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("AWS profile"),
+                                    )
+                                    .child(
+                                        Input::new(&self.s3_profile)
+                                            .id("s3-profile")
+                                            .aria_label("AWS profile")
+                                            .small()
+                                            .h(px(27.))
+                                            .disabled(busy),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("AWS region"),
+                                    )
+                                    .child(
+                                        Input::new(&self.s3_region)
+                                            .id("s3-region")
+                                            .aria_label("AWS region")
+                                            .small()
+                                            .h(px(27.))
+                                            .disabled(busy),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Leave profile and region blank to use the AWS environment \
+                                 and SDK configuration. Opening never requests restoration.",
+                            ),
+                    )
+                    .when_some(panel.error.as_ref(), |card, error| {
+                        card.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.danger)
+                                .child(error.clone()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("s3-cancel")
+                                    .small()
+                                    .label("Cancel")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_s3_panel(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("s3-open")
+                                    .primary()
+                                    .small()
+                                    .rounded(px(7.))
+                                    .label("Open")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_s3(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn job_row(&self, job: &PackJobStatus, panel: &JobsView, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let name = job
@@ -515,6 +750,113 @@ impl Desktop {
             .into_any_element()
     }
 
+    fn s3_job_row(
+        &self,
+        job: &UploadJobStatus,
+        panel: &JobsView,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let kind = s3_job_kind(job);
+        let phase = job.phase.as_str();
+        let resuming = self.resuming_jobs.contains_key(&job.id);
+        let status = s3_job_status(job, resuming);
+        let progress = s3_job_progress(job);
+        let aws = s3_aws_hint(job);
+        let (can_pause, can_resume, can_cancel) =
+            s3_job_controls(job, resuming, panel.pending.is_some());
+        let pause_id = job.id.clone();
+        let resume_id = job.id.clone();
+        let cancel_id = job.id.clone();
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(kind),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("S3 · {aws}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .items_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(job.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{phase} · {status}")),
+                            ),
+                    ),
+            )
+            .child(div().text_size(px(12.)).child(progress))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(format!("job-pause-{}", job.id))
+                            .small()
+                            .label(if job.running && job.pause_requested {
+                                "Pausing…"
+                            } else {
+                                "Pause"
+                            })
+                            .disabled(!can_pause)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.job_action(pause_id.clone(), JobAction::Pause, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("job-resume-{}", job.id))
+                            .small()
+                            .label("Resume")
+                            .disabled(!can_resume)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_job(resume_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("job-cancel-{}", job.id))
+                            .danger()
+                            .small()
+                            .label("Cancel")
+                            .disabled(!can_cancel)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.job_action(cancel_id.clone(), JobAction::Cancel, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn jobs_panel(&self, cx: &Context<Self>) -> AnyElement {
         let Some(panel) = &self.jobs else {
             return div().into_any_element();
@@ -537,14 +879,14 @@ impl Desktop {
                     .child(error.clone()),
             );
         }
-        if panel.jobs.is_empty() {
+        if panel.jobs.is_empty() && panel.s3_jobs.is_empty() {
             if panel.load_error.is_none() && panel.action_error.is_none() {
                 list = list.child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
                         .child(if panel.loaded {
-                            "No local packing jobs."
+                            "No packing or upload jobs."
                         } else {
                             "Loading jobs…"
                         }),
@@ -553,6 +895,9 @@ impl Desktop {
         } else {
             for job in &panel.jobs {
                 list = list.child(self.job_row(job, panel, cx));
+            }
+            for job in &panel.s3_jobs {
+                list = list.child(self.s3_job_row(job, panel, cx));
             }
         }
         v_flex()
@@ -592,7 +937,7 @@ impl Desktop {
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .child(
-                                                "Local resumable packing jobs in the shared CLI and desktop job store.",
+                                                "Local packing and S3 upload jobs in the shared CLI and desktop job store.",
                                             ),
                                     ),
                             )
@@ -622,6 +967,7 @@ impl Desktop {
                                         Button::new("jobs-close")
                                             .small()
                                             .label("Close")
+                                            .disabled(panel.pending.is_some())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close_jobs(window, cx);
                                             })),
@@ -709,6 +1055,12 @@ impl Desktop {
                         .tooltip("Open…"),
                 )
                 .child(
+                    self.s3_button(cx)
+                        .ghost()
+                        .icon(IconName::Cloud)
+                        .tooltip("Open S3 Location…"),
+                )
+                .child(
                     self.jobs_button(cx)
                         .ghost()
                         .icon(IconName::ListTodo)
@@ -788,6 +1140,15 @@ impl Desktop {
                             .w(px(146.))
                             .h(px(28.))
                             .label("New Archive…"),
+                    )
+                    .child(
+                        self.s3_button(cx)
+                            .secondary()
+                            .small()
+                            .rounded(px(7.))
+                            .w(px(146.))
+                            .h(px(28.))
+                            .label("Open S3…"),
                     )
                     .child(
                         self.jobs_button(cx)
@@ -1245,6 +1606,9 @@ impl Render for Desktop {
         }
         if self.create_options.is_some() {
             root = root.child(self.creation_panel(cx));
+        }
+        if self.s3_open.is_some() && !matches!(&self.busy, Some(Busy::Running { .. })) {
+            root = root.child(self.s3_panel(cx));
         }
         if self.jobs.is_some() {
             root = root.child(self.jobs_panel(cx));

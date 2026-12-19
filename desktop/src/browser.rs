@@ -2,6 +2,7 @@
 use gaga_app::{
     ArchiveOptions, Codec, EntryKind, Error, ErrorKind, OperationContext, Pairing, ReadReport,
     Result, Selection,
+    s3::{AwsOptions, S3Client, S3Uri},
 };
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,10 @@ pub struct Page {
     pub rows: Vec<Row>,
 }
 
+pub fn s3_name(uri: &S3Uri) -> String {
+    format!("s3://{}/{}", uri.bucket(), uri.key())
+}
+
 impl Browser {
     pub fn open(path: PathBuf, ctx: &mut OperationContext<'_>) -> Result<Self> {
         let name = path
@@ -42,7 +47,33 @@ impl Browser {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut options = ArchiveOptions::new(path);
+        Self::from_options(ArchiveOptions::new(path), name, ctx)
+    }
+
+    pub fn open_s3(uri: &S3Uri, aws: AwsOptions, ctx: &mut OperationContext<'_>) -> Result<Self> {
+        ctx.cancellation.check()?;
+        let client = S3Client::new(aws)?;
+        ctx.cancellation.check()?;
+        Self::open_s3_with(&client, uri, ctx)
+    }
+
+    pub fn open_s3_with(
+        client: &S3Client,
+        uri: &S3Uri,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<Self> {
+        ctx.cancellation.check()?;
+        let source = client.open(uri)?;
+        ctx.cancellation.check()?;
+        let options = ArchiveOptions::s3(source, None);
+        Self::from_options(options, s3_name(uri), ctx)
+    }
+
+    pub fn from_options(
+        mut options: ArchiveOptions,
+        name: String,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<Self> {
         options.limits.max_entries = MAX_ENTRIES;
         let mut remaining = MAX_NAMES;
         let mut rows = Vec::new();
@@ -211,7 +242,8 @@ mod tests {
         assert_eq!(
             browser
                 .extract_ids([selected], &target, &mut ctx)
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .kind(),
             ErrorKind::SourceChanged
         );
@@ -220,6 +252,137 @@ mod tests {
             Browser::open(path, &mut ctx).unwrap().report.pairing,
             Pairing::Embedded
         );
+    }
+
+    fn assert_pinned_get_trace(trace: &[crate::test_support::fixture::Request]) {
+        assert!(trace.len() > 1);
+        assert_eq!(trace[0].method, "GET");
+        assert_eq!(trace[0].range.as_deref(), Some("bytes=-64"));
+        assert_eq!(trace[0].condition, None);
+        for request in &trace[1..] {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.condition.as_deref(), Some("\"v1\""));
+            assert!(request.path.contains("versionId=original"));
+        }
+    }
+
+    #[test]
+    fn s3_archive_browses_filters_and_extracts_with_checked_pairing() {
+        let origin = crate::test_support::fixture::Server::start();
+        let client = crate::test_support::client(&origin);
+        let uri = "s3://photos/online.gga".parse().unwrap();
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        let browser = Browser::open_s3_with(&client, &uri, &mut ctx).unwrap();
+        assert_eq!(browser.name, "s3://photos/online.gga");
+        assert_eq!(browser.report.pairing, Pairing::Embedded);
+        let page = browser.page("A", 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].path, "a");
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("extracted");
+        browser
+            .extract_ids([page.rows[0].id], &target, &mut ctx)
+            .unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"abc");
+        assert_pinned_get_trace(&origin.trace());
+    }
+
+    #[test]
+    fn s3_matched_pair_extracts_the_checked_literal_selection() {
+        let origin = crate::test_support::fixture::Server::start();
+        let client = crate::test_support::client(&origin);
+        let object = client
+            .open(&"s3://photos/unversioned.gga".parse().unwrap())
+            .unwrap();
+        let index = client
+            .open(&"s3://photos/album.ggi".parse().unwrap())
+            .unwrap();
+        let options = ArchiveOptions::s3(object, Some(index));
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        let browser = Browser::from_options(options, "pair".into(), &mut ctx).unwrap();
+        assert_eq!(browser.report.pairing, Pairing::Matched);
+        let page = browser.page("a", 0);
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("out");
+        browser
+            .extract_ids([page.rows[0].id], &target, &mut ctx)
+            .unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"abc");
+        assert!(origin.trace().iter().all(|request| request.method == "GET"));
+    }
+
+    #[test]
+    fn s3_detached_index_is_browsable_but_cannot_extract() {
+        let origin = crate::test_support::fixture::Server::start();
+        let client = crate::test_support::client(&origin);
+        let uri = "s3://photos/album.ggi".parse().unwrap();
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        let browser = Browser::open_s3_with(&client, &uri, &mut ctx).unwrap();
+        assert_eq!(browser.report.pairing, Pairing::Unchecked);
+        let page = browser.page("A", 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].path, "a");
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("out");
+        assert_eq!(
+            browser
+                .extract_ids([page.rows[0].id], &target, &mut ctx)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unavailable
+        );
+        assert!(!target.exists());
+        assert_pinned_get_trace(&origin.trace());
+    }
+
+    #[test]
+    fn s3_changed_object_is_rejected_after_pinning() {
+        let origin = crate::test_support::fixture::Server::start();
+        let client = crate::test_support::client(&origin);
+        let uri = "s3://photos/swap.gga".parse().unwrap();
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        assert_eq!(
+            Browser::open_s3_with(&client, &uri, &mut ctx)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::SourceChanged
+        );
+        let trace = origin.trace();
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].condition, None);
+        assert!(trace[1..].iter().all(|request| request.condition.is_some()));
+    }
+
+    #[test]
+    fn s3_preflight_cancellation_skips_aws_setup_and_requests() {
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        ctx.cancellation.cancel();
+        let uri = "s3://photos/online.gga".parse().unwrap();
+        let aws = AwsOptions {
+            profile: Some(" ".into()),
+            region: None,
+        };
+        assert_eq!(
+            Browser::open_s3(&uri, aws, &mut ctx).err().unwrap().kind(),
+            ErrorKind::Cancelled
+        );
+        let origin = crate::test_support::fixture::Server::start();
+        let client = crate::test_support::client(&origin);
+        assert_eq!(
+            Browser::open_s3_with(&client, &uri, &mut ctx)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Cancelled
+        );
+        assert!(origin.trace().is_empty());
     }
 
     #[test]
@@ -254,7 +417,8 @@ mod tests {
         assert_eq!(
             browser
                 .extract_ids([], &empty, &mut ctx)
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .kind(),
             ErrorKind::NotFound
         );

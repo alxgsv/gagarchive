@@ -36,6 +36,38 @@ pub fn explain(e: Error) -> String {
         }
         .into();
     }
+    if let Some(aws) = gaga_app::s3::AwsError::from_error(&e) {
+        return match aws {
+            gaga_app::s3::AwsError::MissingRegion => {
+                "AWS region missing. Enter a region or configure it in the AWS profile or environment."
+            }
+            gaga_app::s3::AwsError::Credentials => {
+                "AWS credentials unavailable. Check the profile or sign in with the AWS CLI."
+            }
+            gaga_app::s3::AwsError::ExpiredSession => {
+                "AWS session expired. Renew the profile sign-in and try again."
+            }
+            gaga_app::s3::AwsError::AccessDenied => {
+                "AWS access denied. Check the profile permissions for this archive or index."
+            }
+            gaga_app::s3::AwsError::RestoreRequired => {
+                "This S3 archive is in cold storage. Browse its .ggi index instead."
+            }
+        }
+        .into();
+    }
+    if e.kind() == ErrorKind::Unavailable {
+        match e.operation() {
+            "AWS object or bucket unavailable" => {
+                return "The S3 object or bucket is unavailable. Check the key, version and permissions."
+                    .into();
+            }
+            "AWS request failed. Check connectivity, endpoint and region" => {
+                return "Could not reach AWS. Check connectivity, endpoint and region.".into();
+            }
+            _ => {}
+        }
+    }
     match e.kind() {
         ErrorKind::ResourceLimit
             if matches!(
@@ -57,6 +89,29 @@ pub fn explain(e: Error) -> String {
             return "This job requires the recorded Zstandard version to resume.".into();
         }
         ErrorKind::Cancelled if e.operation() == "packing paused" => "Packing paused.",
+        ErrorKind::Cancelled if e.operation() == "upload paused" => "Upload paused.",
+        ErrorKind::NotFound if e.operation() == "unknown upload job" => {
+            return "The S3 job no longer exists. Refresh Jobs.".into();
+        }
+        ErrorKind::NotFound if e.operation() == "unknown pack job" => {
+            return "The pack job no longer exists. Refresh Jobs.".into();
+        }
+        ErrorKind::Integrity if e.operation() == "verify published S3 object" => {
+            return "The published S3 object could not be verified. Check the upload in S3 before starting a new upload."
+                .into();
+        }
+        ErrorKind::Integrity
+            if matches!(
+                e.operation(),
+                "verify journaled upload bytes"
+                    | "a confirmed direct upload part is missing or changed"
+                    | "verify S3 part checksum"
+                    | "check S3 upload length"
+            ) =>
+        {
+            return "The upload job's local or remote part data is damaged or changed. Start a new upload."
+                .into();
+        }
         ErrorKind::Malformed | ErrorKind::Integrity => {
             "Could not verify this file. Check the archive and its matching index."
         }
@@ -73,7 +128,15 @@ pub fn explain(e: Error) -> String {
             "The destination already exists and will not be overwritten. Choose another location."
         }
         ErrorKind::SourceChanged if e.operation() == "source changed during packing" => {
-            "The source changed while creating the archive. Try again."
+            "The source changed while creating the archive. Start a new archive or upload."
+        }
+        ErrorKind::SourceChanged
+            if matches!(
+                e.operation(),
+                "local archive changed since job creation" | "local archive changed during transfer"
+            ) =>
+        {
+            "The local archive changed after this upload job was created. Start a new upload."
         }
         ErrorKind::SourceChanged if e.operation() == "output directory changed" => {
             "The destination folder changed. Check it before extracting again."
@@ -230,5 +293,103 @@ mod tests {
             )
             .contains("Resume the job")
         );
+    }
+
+    #[test]
+    fn upload_job_failures_are_distinct_and_actionable() {
+        let missing = explain(
+            Error::new(
+                ErrorKind::Unavailable,
+                "multipart upload no longer exists. Start a new upload",
+            )
+            .with_source(gaga_app::JobFailure::MissingUpload),
+        );
+        assert!(missing.contains("upload no longer exists"), "{missing}");
+        let busy = explain(
+            Error::new(ErrorKind::Unavailable, "another worker owns this job")
+                .with_source(gaga_app::JobFailure::Busy),
+        );
+        assert!(busy.contains("Another worker"), "{busy}");
+        assert!(
+            explain(Error::new(ErrorKind::Cancelled, "upload paused")).contains("Upload paused")
+        );
+        assert!(
+            explain(Error::new(ErrorKind::NotFound, "unknown upload job"))
+                .contains("S3 job no longer exists")
+        );
+        assert!(
+            explain(Error::new(
+                ErrorKind::SourceChanged,
+                "local archive changed since job creation"
+            ))
+            .contains("Start a new upload")
+        );
+        for operation in [
+            "verify journaled upload bytes",
+            "a confirmed direct upload part is missing or changed",
+            "verify S3 part checksum",
+            "check S3 upload length",
+        ] {
+            let message = explain(Error::new(ErrorKind::Integrity, operation));
+            assert!(
+                message.contains("Start a new upload"),
+                "{operation}: {message}"
+            );
+        }
+        assert!(
+            explain(Error::new(ErrorKind::NotFound, "unknown pack job"))
+                .contains("pack job no longer exists")
+        );
+        assert!(
+            explain(Error::new(
+                ErrorKind::Integrity,
+                "verify published S3 object"
+            ))
+            .contains("published S3 object could not be verified")
+        );
+        assert!(
+            explain(Error::new(
+                ErrorKind::SourceChanged,
+                "local archive changed during transfer"
+            ))
+            .contains("Start a new upload")
+        );
+    }
+
+    #[test]
+    fn aws_failures_are_actionable_and_keep_credentials_out_of_messages() {
+        let cases = [
+            (
+                gaga_app::s3::AwsError::MissingRegion,
+                "configure it in the aws profile",
+            ),
+            (
+                gaga_app::s3::AwsError::Credentials,
+                "credentials unavailable",
+            ),
+            (gaga_app::s3::AwsError::ExpiredSession, "session expired"),
+            (gaga_app::s3::AwsError::AccessDenied, "access denied"),
+            (gaga_app::s3::AwsError::RestoreRequired, ".ggi index"),
+        ];
+        for (aws, expected) in cases {
+            let message =
+                explain(Error::new(ErrorKind::Unavailable, "AWS request failed").with_source(aws));
+            assert!(message.to_lowercase().contains(expected), "{message}");
+            assert!(!message.contains("(Unavailable)"), "{message}");
+        }
+        for (operation, expected) in [
+            (
+                "AWS object or bucket unavailable",
+                "Check the key, version and permissions",
+            ),
+            (
+                "AWS request failed. Check connectivity, endpoint and region",
+                "Could not reach AWS",
+            ),
+        ] {
+            let message = explain(Error::new(ErrorKind::Unavailable, operation));
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("(Unavailable)"), "{message}");
+        }
     }
 }

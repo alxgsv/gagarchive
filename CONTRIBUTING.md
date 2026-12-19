@@ -65,7 +65,9 @@ cargo test --frozen -p gaga-app --features s3 --test pack_jobs --test upload rea
 
 The [desktop workspace](desktop/Cargo.toml) has its own lockfile and Rust
 version so the libraries and CLI build independently of the windowing stack.
-[GPUI Kit](https://github.com/longbridge/gpui-kit) re-exports
+The desktop crate enables the `gaga-app` `s3` feature for explicit S3
+locations; the root CLI and library workspace keep their own independent
+features. [GPUI Kit](https://github.com/longbridge/gpui-kit) re-exports
 [GPUI](https://github.com/zed-industries/gpui) and provides the controls,
 icons and test harness. The [window](desktop/src/main.rs) runs archive I/O
 on background tasks. The [view](desktop/src/view.rs) renders the current
@@ -88,7 +90,12 @@ cargo run --frozen
 
 The [native browser tests](desktop/src/browser.rs) exercise filtering,
 offline browsing, literal extraction and changes between listing and
-extraction. For a manual check, follow the [desktop walkthrough](README.md#desktop-preview).
+extraction. S3 browser tests use the shared loopback fixture from
+[`tests/support/s3.rs`](tests/support/s3.rs) with an injected test provider.
+They pin and browse explicit S3 archives and detached indexes, reject changed
+objects after pinning, keep detached indexes browsing-only, and check that
+extraction rechecks identity and pairing without sending a restore request. For a manual check, follow the
+[desktop walkthrough](README.md#desktop-preview).
 Filter for `Фото/🪿` in both fixtures. The detached index should allow
 browsing only. Extract from the archive into a fresh directory, then repeat
 and check that the original file remains intact. Check several entries with
@@ -98,14 +105,26 @@ folder with **New Archive…** or by dropping the folder on the window, try
 the compression and external-index options, cancel the destination picker
 once, then confirm that the result opens and shows the source files. Try **Resumable** creation, or start a resumable job with
 `gaga pack <folder> -o <archive> --resumable`, then open **Jobs…** in the app
-and check pause, resume and cancel against the shared job store.
+and check pause, resume and cancel against the shared job store. With a
+configured AWS profile or environment, try **Open S3…** with explicit `.ggi`
+and `.gga` locations; keep credentials out of the app and its settings. Start
+a resumable S3 upload or direct pack with the CLI, then check that **Jobs…**
+lists its kind, phase, confirmed and estimated bytes, and lets you pause,
+resume and cancel it without exposing credentials.
 
 The [GPUI tests](desktop/src/tests.rs) run as part of `cargo test`. They
 mount the production view in a test window, simulate path picker responses
 and input method composition, and exercise keyboard navigation, creation,
-jobs, cancellation and extraction. For a platform check, also drop a folder from
-Finder and cancel the destination picker; verify that the previous filter
-and selection remain unchanged.
+jobs, cancellation, extraction and the S3 location panel. S3 panel tests
+cover validation, optional profile and region parsing, a cold archive error,
+and browsing an archive and detached index through the loopback fixture. S3
+job tests use the loopback upload fixture from
+[`tests/support/upload.rs`](tests/support/upload.rs) to list `upload` and
+`s3-pack` jobs together with local packing jobs, check confirmed and
+estimated byte display, pause, resume and cancel through `UploadJobs`, and
+report busy ownership conflicts and missing multipart uploads. For a
+platform check, also drop a folder from Finder and cancel the destination
+picker; verify that the previous filter and selection remain unchanged.
 
 ## HTTP workflow tests
 
