@@ -9,22 +9,26 @@ return later to browse or recover a file without using the terminal.
 
 ## Local browser preview
 
+- [x] Build the [native Rust view](../desktop/src/view.rs) with GPUI and
+  GPUI Kit in an independent workspace. Keep the CLI and library builds
+  free of desktop dependencies.
 - [x] Open a local archive or detached index through a native file picker
-  or drop. Call the public Application API in-process from
-  [Tauri commands](../desktop/src/main.rs) without a CLI or catalog.
+  or drop. Run [archive operations](../desktop/src/browser.rs) in-process
+  on background tasks using the public Application API.
 - [x] Display embedded, matched and detached index states. Filter by path
   offline, page through results and select entries using the keyboard.
 - [x] Extract a file or directory with a literal selection into a chosen
   folder. Recheck the listed root digest and pairing before writing.
   Support cancellation and preserve existing files.
-- [x] Match progress dialogs and cancellation to the active operation.
-  Ignore stale page replies, preserve focus during IME input, and wait
-  for filtered results before moving focus to the list.
+- [x] Bind cancellation to the active operation. Filter the in-memory
+  listing synchronously and keep focus in the input during IME composition.
+  Exercise the window with [GPUI regression tests](../desktop/src/tests.rs).
 
 See the [walkthrough](../README.md#desktop-preview) and
 [checks](../CONTRIBUTING.md#desktop-preview). The current preview keeps
 the bounded listing in native memory. Extend it to larger archives without
-requiring a persistent catalog.
+requiring a persistent catalog. The [optional catalog](10-catalog.md) remains
+deferred until after the first release.
 
 ## Remaining work
 

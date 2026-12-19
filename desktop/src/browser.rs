@@ -1,10 +1,8 @@
-//! Local browsing state stays in Rust. A webview can select rows by number
-//! but cannot supply paths to read or a destination to write.
+//! Bounded, immutable listing shared by the window and extraction tasks.
 use gaga_app::{
     ArchiveOptions, Codec, EntryKind, Error, ErrorKind, OperationContext, Pairing, ReadReport,
     Result, Selection,
 };
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: u64 = 100_000;
@@ -13,38 +11,28 @@ const PAGE: usize = 100;
 
 pub struct Browser {
     options: ArchiveOptions,
-    report: ReadReport,
+    pub report: ReadReport,
     rows: Vec<Row>,
-    name: String,
+    pub name: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Clone)]
 pub struct Row {
-    id: usize,
-    path: String,
-    directory: bool,
-    original: u64,
-    stored: u64,
-    compressed: bool,
-    #[serde(skip)]
+    pub id: usize,
+    pub path: String,
+    pub directory: bool,
+    pub original: u64,
+    pub stored: u64,
+    pub compressed: bool,
     search: String,
 }
 
-#[derive(Serialize)]
+#[derive(Default)]
 pub struct Page {
-    total: usize,
-    offset: usize,
-    previous: usize,
-    rows: Vec<Row>,
-}
-
-#[derive(Serialize)]
-pub struct Summary {
-    session: u32,
-    name: String,
-    pairing: &'static str,
-    size: u64,
-    count: usize,
+    pub total: usize,
+    pub offset: usize,
+    pub previous: usize,
+    pub rows: Vec<Row>,
 }
 
 impl Browser {
@@ -81,18 +69,8 @@ impl Browser {
         })
     }
 
-    pub fn summary(&self, session: u32) -> Summary {
-        Summary {
-            session,
-            name: self.name.clone(),
-            pairing: match self.report.pairing {
-                Pairing::Embedded => "embedded",
-                Pairing::Matched => "matched",
-                Pairing::Unchecked => "detached",
-            },
-            size: self.report.info.archive_size,
-            count: self.rows.len(),
-        }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 
     pub fn page(&self, filter: &str, offset: usize) -> Page {
@@ -159,7 +137,7 @@ mod tests {
         let mut ignore = |_| {};
         let mut ctx = OperationContext::new(&mut ignore);
         let browser = Browser::open(path, &mut ctx).unwrap();
-        assert_eq!(browser.summary(1).pairing, "detached");
+        assert_eq!(browser.report.pairing, Pairing::Unchecked);
         let result = browser.page("фоТО/🪿", 0);
         assert_eq!(result.total, 1);
         assert_eq!(result.rows[0].path, "Фото/🪿");
@@ -212,7 +190,7 @@ mod tests {
         pack.create_external_index = true;
         gaga_app::pack(&pack, &mut ctx).unwrap();
         let browser = Browser::open(path.clone(), &mut ctx).unwrap();
-        assert_eq!(browser.summary(1).pairing, "matched");
+        assert_eq!(browser.report.pairing, Pairing::Matched);
         let selected = browser.page("[a]*", 0).rows[0].id;
         let out = temp.path().join("out");
         browser.extract(selected, &out, &mut ctx).unwrap();
@@ -231,8 +209,8 @@ mod tests {
         );
         assert!(!target.exists());
         assert_eq!(
-            Browser::open(path, &mut ctx).unwrap().summary(2).pairing,
-            "embedded"
+            Browser::open(path, &mut ctx).unwrap().report.pairing,
+            Pairing::Embedded
         );
     }
 }

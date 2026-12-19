@@ -18,8 +18,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Desktop preview
 
-On macOS with Rust and Xcode installed, run the [desktop app](desktop)
-from the repository root.
+The [desktop app](desktop) is a native Rust client built with
+[GPUI](https://github.com/zed-industries/gpui) and
+[GPUI Kit](https://github.com/longbridge/gpui-kit). It calls the Application
+API directly. On macOS with Xcode and Rust 1.100 or newer, run it from
+the repository root.
 
 ```sh
 cargo run --locked --manifest-path desktop/Cargo.toml
@@ -32,9 +35,12 @@ extract files. The window distinguishes an embedded index, a matched
 pair and a standalone index. Matching checks the archive identity and
 footer. File contents are verified during extraction.
 
-Use **⌘F** to filter by a substring of the full path, then **↓** to focus
-the results. Select a file or directory with the arrow keys and press
-**Enter** to choose a destination. Names such as `[a]*` are literal.
+Use **⌘F** to filter by a substring of the full path, then **↓** or
+**Enter** to focus the results. Use the arrow keys to select a file or
+directory and **Page Up** or **Page Down** to change pages. Press **⌘I**
+to show or hide the inspector. Press **Enter** in the list or **⇧⌘E** to
+choose a destination, even with the inspector hidden.
+Press **Esc** to cancel an operation. Names such as `[a]*` are literal.
 Extraction preserves relative paths and refuses to overwrite existing
 files. After cancellation or failure, previously extracted files remain.
 

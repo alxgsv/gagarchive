@@ -1,6 +1,7 @@
 # Developing Gagarchive
 
-Use Rust 1.91.0 or newer with Cargo, rustfmt and Clippy, plus Python 3.10+
+For the libraries and CLI, use Rust 1.91.0 or newer with Cargo, rustfmt
+and Clippy, plus Python 3.10+
 for the independent [fixture generator](tests/generate_vectors.py).
 A C toolchain builds the bundled Zstandard and SQLite libraries.
 Local filesystem operations in `gaga-app` and `gaga-cli` require Unix.
@@ -62,10 +63,19 @@ cargo test --frozen -p gaga-app --features s3 --test pack_jobs --test upload rea
 
 ## Desktop preview
 
-The [Tauri project](desktop/Cargo.toml) has its own workspace and lockfile
-so headless builds can run without a webview toolchain. The frontend is
-bundled from [static files](desktop/ui) with no Node build step. On macOS
-with Xcode, run these commands after the workspace tests.
+The [desktop workspace](desktop/Cargo.toml) has its own lockfile and Rust
+version so the libraries and CLI build independently of the windowing stack.
+[GPUI Kit](https://github.com/longbridge/gpui-kit) re-exports
+[GPUI](https://github.com/zed-industries/gpui) and provides the controls,
+icons and test harness. The [window](desktop/src/main.rs) runs archive I/O
+on background tasks. The [view](desktop/src/view.rs) renders the current
+page and handles input in Rust. The [application menu](desktop/src/menu.rs)
+shares actions with keyboard shortcuts. On macOS, [AppKit](desktop/src/macos.rs)
+supplies the accent color and file type icons. Icon lookups use the extension
+or folder type and never access an entry on disk.
+
+On macOS with Xcode and Rust 1.100 or newer, run the following commands
+after the workspace tests.
 
 ```sh
 cd desktop
@@ -83,17 +93,12 @@ Filter for `Фото/🪿` in both fixtures. The detached index should allow
 browsing only. Extract from the archive into a fresh directory, then repeat
 and check that the original file remains intact.
 
-The [UI regression tests](desktop/tests/app.test.cjs) run the shipped
-frontend in headless Chrome. They control the order of Tauri replies and
-events to exercise cancellation, focus, filtering and IME composition.
-With Node.js 20+ and Chrome installed, run these commands from the
-repository root. Set `CHROME_PATH` to use another Chromium executable.
-
-```sh
-cd desktop/tests
-npm ci --ignore-scripts
-npm test
-```
+The [GPUI tests](desktop/src/tests.rs) run as part of `cargo test`. They
+mount the production view in a test window, simulate path picker responses
+and input method composition, and exercise keyboard navigation, cancellation
+and extraction. For a platform check, also drop an archive from Finder,
+cancel the destination picker and verify that the filter and selection
+remain unchanged.
 
 ## HTTP workflow tests
 
