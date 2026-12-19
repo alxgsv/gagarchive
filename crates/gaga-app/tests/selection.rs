@@ -196,3 +196,35 @@ fn impossible_glob_prefix_does_not_mark_the_archive_malformed() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn checked_extraction_pins_index_and_pairing_before_opening_output() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("view.gga");
+    let index = file.with_extension("ggi");
+    let out = temp.path().join("out");
+    fs::write(&file, include_bytes!("../../../tests/vectors/single.gga")).unwrap();
+    let options = ArchiveOptions::new(&file);
+    let mut noop = |_| {};
+    let mut ctx = OperationContext::new(&mut noop);
+    let select = Selection::literal(["a"])?;
+    let embedded = select.list(&options, &mut ctx, |_| Ok(()))?;
+    assert_eq!(embedded.pairing, Pairing::Embedded);
+    fs::write(&index, include_bytes!("../../../tests/vectors/single.ggi")).unwrap();
+    let matched = select.list(&options, &mut ctx, |_| Ok(()))?;
+    assert_eq!(matched.pairing, Pairing::Matched);
+    let offline = select.list(&ArchiveOptions::new(index), &mut ctx, |_| Ok(()))?;
+    assert_eq!(offline.pairing, Pairing::Unchecked);
+    let mut changed = matched.clone();
+    changed.root_digest[0] ^= 1;
+    for prior in [embedded, offline, changed] {
+        let error = select
+            .extract_checked(&options, &prior, &out, &mut ctx)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::SourceChanged);
+        assert!(!out.exists());
+    }
+    select.extract_checked(&options, &matched, &out, &mut ctx)?;
+    assert!(out.join("a").is_file());
+    Ok(())
+}

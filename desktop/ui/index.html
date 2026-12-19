@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Gagarchive</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M2 18V6q0-2 2-2h6l3 3h7q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z"/><path d="M2 10h20"/></symbol>
+  <symbol id="doc" viewBox="0 0 24 24"><path d="M5 4q0-2 2-2h7l5 5v13q0 2-2 2H7q-2 0-2-2Z"/><path d="M14 2v6h5M9 13h6m-6 4h4"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></symbol>
+  <symbol id="back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+</svg>
+<main id="start">
+  <img src="lake.svg" alt="" draggable="false">
+  <h1>Gagarchive</h1>
+  <p>Drop a <strong>.gga</strong> archive or a <strong>.ggi</strong> index here<br>to browse its contents offline.</p>
+  <button class="primary open"><svg><use href="#folder"/></svg>Open file… <kbd id="shortcut">⌘O</kbd></button>
+</main>
+<main id="viewer" hidden>
+  <header>
+    <div class="mark"><svg><use href="#folder"/></svg></div>
+    <div class="source"><h1 id="name" dir="auto"></h1><div id="summary"></div></div>
+    <button class="open"><svg><use href="#folder"/></svg>Open file…</button>
+  </header>
+  <section class="workspace">
+    <div class="files">
+      <label><svg><use href="#search"/></svg><input id="filter" type="search" placeholder="Filter by name or path" aria-label="Filter by name or path" autocomplete="off" spellcheck="false"></label>
+      <div class="columns"><span>Path</span><span>Size</span></div>
+      <div id="rows" role="listbox" aria-label="Archive contents" tabindex="0"></div>
+      <footer>
+        <span id="count" role="status"></span>
+        <button id="prev" aria-label="Previous page"><svg><use href="#back"/></svg></button>
+        <button id="nextPage" aria-label="Next page"><svg><use href="#next"/></svg></button>
+      </footer>
+    </div>
+    <aside>
+      <div id="details" hidden>
+        <svg class="large"><use id="kind" href="#doc"/></svg>
+        <h2 id="filename" dir="auto"></h2>
+        <p id="parent" dir="auto"></p>
+        <dl id="metadata">
+          <dt>Original size</dt><dd id="original"></dd>
+          <dt>Stored size</dt><dd id="stored"></dd>
+          <dt>Compression</dt><dd id="codec"></dd>
+        </dl>
+        <p id="advice"></p>
+        <button class="primary" id="extract"><svg><use href="#download"/></svg><span>Extract…</span></button>
+      </div>
+    </aside>
+  </section>
+</main>
+<div id="notice" role="status" hidden><span></span><button aria-label="Dismiss">×</button></div>
+<dialog id="busy" aria-labelledby="task"><progress></progress><h2 id="task"></h2><button id="cancel">Cancel</button></dialog>
+</body>
+</html>

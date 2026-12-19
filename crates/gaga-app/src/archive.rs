@@ -223,6 +223,8 @@ pub fn verify(options: &ArchiveOptions, ctx: &mut OperationContext<'_>) -> Resul
             ctx.report(progress)
         })?;
         Ok(ReadReport {
+            pairing: reader.pairing(),
+            root_digest: reader.root_digest(),
             info: reader.info().clone(),
             progress,
         })

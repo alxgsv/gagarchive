@@ -1,0 +1,6 @@
+{
+  "name": "gagarchive-ui-tests",
+  "private": true,
+  "scripts": { "test": "node --test app.test.cjs" },
+  "devDependencies": { "playwright-core": "1.66.1" }
+}

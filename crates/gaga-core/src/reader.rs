@@ -22,6 +22,7 @@ pub struct Reader<'a, I: ?Sized, A: ?Sized = I> {
     archive: Option<&'a A>,
     base: u64,
     index: Index,
+    root_digest: [u8; 32],
     pairing: Pairing,
     options: ReadOptions,
 }
@@ -109,6 +110,7 @@ impl<'a, I: AsyncByteSource + ?Sized, A: AsyncByteSource + ?Sized> Reader<'a, I,
             archive,
             base,
             index,
+            root_digest: footer.root_digest,
             pairing,
             options,
         })
@@ -117,6 +119,11 @@ impl<'a, I: AsyncByteSource + ?Sized, A: AsyncByteSource + ?Sized> Reader<'a, I,
     pub fn info(&self) -> &ArchiveInfo {
         &self.index.info
     }
+    /// Digest of the validated root, including its page descriptors.
+    pub fn root_digest(&self) -> [u8; 32] {
+        self.root_digest
+    }
+
     pub fn pairing(&self) -> Pairing {
         self.pairing
     }

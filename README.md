@@ -16,6 +16,33 @@ Follow the [AWS setup guide](docs/aws-setup.md) to create a private bucket,
 sign in and verify your first backup.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
+## Desktop preview
+
+On macOS with Rust and Xcode installed, run the [desktop app](desktop)
+from the repository root.
+
+```sh
+cargo run --locked --manifest-path desktop/Cargo.toml
+```
+
+Drop a local file into the window or press **⌘O**. Try
+[unicode.ggi](tests/vectors/unicode.ggi) to browse an index offline.
+Open [unicode.gga](tests/vectors/unicode.gga) to check the sibling and
+extract files. The window distinguishes an embedded index, a matched
+pair and a standalone index. Matching checks the archive identity and
+footer. File contents are verified during extraction.
+
+Use **⌘F** to filter by a substring of the full path, then **↓** to focus
+the results. Select a file or directory with the arrow keys and press
+**Enter** to choose a destination. Names such as `[a]*` are literal.
+Extraction preserves relative paths and refuses to overwrite existing
+files. After cancellation or failure, previously extracted files remain.
+
+This preview keeps one listing in memory, up to 100,000 entries and
+16 MiB of UTF-8 path names. It needs no catalog, CLI installation or AWS
+credentials. Use the [CLI](#local-cli) for packing, larger listings,
+globs, resumable jobs and S3 operations.
+
 ## Writing an archive in Rust
 
 Run the [writer example](crates/gaga-core/examples/write.rs) with

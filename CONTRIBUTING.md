@@ -60,6 +60,41 @@ filter below to keep the paid AWS test excluded.
 cargo test --frozen -p gaga-app --features s3 --test pack_jobs --test upload real_disk_full -- --ignored --test-threads=1
 ```
 
+## Desktop preview
+
+The [Tauri project](desktop/Cargo.toml) has its own workspace and lockfile
+so headless builds can run without a webview toolchain. The frontend is
+bundled from [static files](desktop/ui) with no Node build step. On macOS
+with Xcode, run these commands after the workspace tests.
+
+```sh
+cd desktop
+cargo fetch --locked
+cargo fmt --all -- --check
+cargo clippy --frozen --all-targets -- -D warnings
+cargo test --frozen
+cargo run --frozen
+```
+
+The [native browser tests](desktop/src/browser.rs) exercise filtering,
+offline browsing, literal extraction and changes between listing and
+extraction. For a manual check, follow the [desktop walkthrough](README.md#desktop-preview).
+Filter for `Фото/🪿` in both fixtures. The detached index should allow
+browsing only. Extract from the archive into a fresh directory, then repeat
+and check that the original file remains intact.
+
+The [UI regression tests](desktop/tests/app.test.cjs) run the shipped
+frontend in headless Chrome. They control the order of Tauri replies and
+events to exercise cancellation, focus, filtering and IME composition.
+With Node.js 20+ and Chrome installed, run these commands from the
+repository root. Set `CHROME_PATH` to use another Chromium executable.
+
+```sh
+cd desktop/tests
+npm ci --ignore-scripts
+npm test
+```
+
 ## HTTP workflow tests
 
 The CLI enables HTTP by default. The application library opts in via

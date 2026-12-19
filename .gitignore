@@ -1,2 +1,6 @@
 /target/
 .DS_Store
+
+/desktop/target/
+/desktop/gen/
+/desktop/tests/node_modules/

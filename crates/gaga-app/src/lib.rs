@@ -21,7 +21,7 @@ pub use http::{HttpOptions, HttpSource};
 
 pub use archive::{index, list, verify};
 pub use extract::extract;
-pub use gaga_core::{ArchiveInfo, Codec, Entry, EntryKind, ReadOptions};
+pub use gaga_core::{ArchiveInfo, Codec, Entry, EntryKind, Pairing, ReadOptions};
 pub use pack::pack;
 
 use std::path::PathBuf;
@@ -222,6 +222,10 @@ pub struct IndexReport {
 
 #[derive(Clone, Debug)]
 pub struct ReadReport {
+    /// The pairing observed by the same reader that produced the result.
+    pub pairing: Pairing,
+    /// Pin the index across a subsequent extraction, even if a UUID is reused.
+    pub root_digest: [u8; 32],
     pub info: ArchiveInfo,
     pub progress: Progress,
 }

@@ -266,6 +266,8 @@ impl Selection {
                 ctx.report(progress)
             })?;
             Ok(ReadReport {
+                pairing: reader.pairing(),
+                root_digest: reader.root_digest(),
                 info: reader.info().clone(),
                 progress,
             })

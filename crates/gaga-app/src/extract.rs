@@ -197,8 +197,40 @@ impl Selection {
         destination: &Path,
         ctx: &mut OperationContext<'_>,
     ) -> Result<ReadReport> {
+        self.extract_impl(archive, None, destination, ctx)
+    }
+
+    /// Require the same validated index and pairing seen during browsing.
+    /// Check before creating the output directory, on the extraction reader.
+    pub fn extract_checked(
+        &self,
+        archive: &ArchiveOptions,
+        expected: &ReadReport,
+        destination: &Path,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<ReadReport> {
+        self.extract_impl(archive, Some(expected), destination, ctx)
+    }
+
+    fn extract_impl(
+        &self,
+        archive: &ArchiveOptions,
+        expected: Option<&ReadReport>,
+        destination: &Path,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<ReadReport> {
         let token = ctx.cancellation.clone();
         with_reader(archive, &token, false, |reader| {
+            if expected.is_some_and(|r| {
+                r.info != *reader.info()
+                    || r.pairing != reader.pairing()
+                    || r.root_digest != reader.root_digest()
+            }) {
+                return Err(Error::new(
+                    ErrorKind::SourceChanged,
+                    "archive or index changed since listing",
+                ));
+            }
             let limits = archive.limits.read;
             if self.all() {
                 reader.verify_index()?;
@@ -267,6 +299,8 @@ impl Selection {
                 target.finish(ctx)?;
             }
             Ok(ReadReport {
+                pairing: reader.pairing(),
+                root_digest: reader.root_digest(),
                 info: reader.info().clone(),
                 progress,
             })

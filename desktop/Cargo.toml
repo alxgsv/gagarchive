@@ -1,0 +1,25 @@
+[package]
+name = "gaga-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+# Keep WebKit and the desktop toolchain out of headless builds.
+[workspace]
+resolver = "3"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+gaga-app = { path = "../crates/gaga-app" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
