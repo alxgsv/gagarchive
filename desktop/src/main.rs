@@ -1766,6 +1766,8 @@ fn main() {
             gpui_kit::init(cx);
             view::init_theme(cx);
             menu::init(cx);
+            #[cfg(target_os = "macos")]
+            macos::set_dock_icon();
             cx.activate(true);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

@@ -1,10 +1,24 @@
 //! macOS presentation only. Never ask Finder to open or inspect an archived path.
 use gpui_kit::{Hsla, Image, ImageFormat, Rgba};
 use objc2::AnyThread;
-use objc2_app_kit::{NSColor, NSColorSpace, NSImage, NSWorkspace};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_app_kit::{NSApplication, NSColor, NSColorSpace, NSImage, NSImageView, NSWorkspace};
+use objc2_foundation::{MainThreadMarker, NSData, NSString};
 use objc2_uniform_type_identifiers::UTType;
 use std::{collections::HashMap, path::Path, sync::Arc};
+
+// Cargo launches the binary without an app bundle to supply the Dock icon.
+pub fn set_dock_icon() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../icons/icon.png"));
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let view = NSImageView::imageViewWithImage(&image, mtm);
+        let tile = NSApplication::sharedApplication(mtm).dockTile();
+        tile.setContentView(Some(&view));
+        tile.display();
+    }
+}
 
 pub fn accent() -> Option<Hsla> {
     MainThreadMarker::new()?;
