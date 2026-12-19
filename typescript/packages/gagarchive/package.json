@@ -1,0 +1,28 @@
+{
+  "name": "gagarchive",
+  "version": "0.1.0",
+  "description": "Read and write Gagarchive archives and back up directories from Node.js",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": "./dist/node/index.js",
+    "./app": "./dist/node/app.js",
+    "./s3": "./dist/node/s3.js",
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/node/index.d.ts",
+  "files": [
+    "dist",
+    "native"
+  ],
+  "peerDependencies": {
+    "gagarchive-s3": "0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "gagarchive-s3": {
+      "optional": true
+    }
+  }
+}

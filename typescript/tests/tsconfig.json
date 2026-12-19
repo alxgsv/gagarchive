@@ -1,0 +1,12 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["es2024", "esnext.array", "esnext.disposable", "dom", "dom.iterable", "dom.asynciterable"],
+    "types": ["node"],
+    "rootDir": ".",
+    "noEmit": true,
+    "declaration": false,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.ts", "suite", "browser"]
+}

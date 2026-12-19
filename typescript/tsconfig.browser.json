@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["es2024", "dom", "dom.iterable", "dom.asynciterable", "esnext.disposable"],
+    "types": [],
+    "outDir": "packages/gagarchive-browser/dist"
+  },
+  "include": ["src/browser", "src/shared"]
+}

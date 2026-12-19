@@ -1,0 +1,16 @@
+{
+  "name": "gagarchive-browser",
+  "version": "0.1.0",
+  "description": "Read Gagarchive archives in a browser",
+  "type": "module",
+  "exports": {
+    ".": "./dist/browser/index.js",
+    "./gaga_wasm_bg.wasm": "./dist/wasm/gaga_wasm_bg.wasm",
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/browser/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false
+}

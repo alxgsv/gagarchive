@@ -1,0 +1,22 @@
+[package]
+name = "gaga-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gaga-core.workspace = true
+gaga-js-common.workspace = true
+# gaga-core generates archive IDs. In a browser they come from Web Crypto.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+tokio.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4"

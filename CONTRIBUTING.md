@@ -176,3 +176,53 @@ Keep shared dependencies in step with the root lockfile. A packing job
 resumes only with the Zstandard version that started it. Compare release
 builds with the [benchmark](python/tests/bench.py), which reports the
 [overhead](plan/13-python.md#overhead).
+
+## TypeScript bindings
+
+[typescript](typescript/README.md) is a separate Cargo and npm workspace with
+its own lockfiles, so building the Rust crates needs no Node.js. It produces
+three packages. `gagarchive` has the default features. `gagarchive-s3` adds S3
+and replaces the native module of the first one when both are installed in
+exactly the same version. `gagarchive-browser` holds the reader of `gaga-core`
+as WebAssembly. Their versions appear in `typescript/Cargo.toml` and in every
+`package.json`. A test compares them.
+
+The bindings add no operations of their own. Change `gaga-core` or `gaga-app`
+first, then bind the result.
+
+- [crates/common](typescript/crates/common/src/lib.rs) connects callbacks of
+  JavaScript to the reader. The [native](typescript/crates/native/src/lib.rs)
+  and the [WebAssembly](typescript/crates/wasm/src/lib.rs) modules use it.
+- [src/shared](typescript/src/shared/index.ts) is the reader and the Fetch
+  adapter of both platforms. Keep Node.js out of it and out of `src/browser`.
+- The build generates
+  [binding.d.ts](typescript/src/node/binding.d.ts) from the native module, and
+  the compiler checks `src/node` against it. Commit its changes.
+
+The browser package needs Clang and `llvm-ar` with WebAssembly support, because
+Zstandard is C code. The tools of Xcode lack it. On macOS run
+`brew install llvm`. Install the Rust target with
+`rustup target add wasm32-unknown-unknown`. With a Rust that does not come from
+rustup, the build compiles the standard library itself and also needs
+`wasm-ld` from `brew install lld`.
+
+Run these commands from `typescript/` with Node.js 22.18 or newer and Chrome.
+
+```sh
+npm ci
+node scripts/lint.ts
+node scripts/build.ts
+node scripts/test.ts base
+node scripts/test.ts s3
+```
+
+`scripts/test.ts` installs the packed packages into `tests/` and checks that
+they are the fresh build. It then compiles strict consumers and runs the tests,
+including the examples of the [README](typescript/README.md). They use the Rust
+helper of the Python bindings and the loopback fixtures above, and refuse to
+run with `gaga` on `PATH`. While you work, build only what changed, as in
+`node scripts/build.ts types`, which only compiles TypeScript, or
+`node scripts/build.ts node --debug`.
+
+The [portable cases](typescript/tests/suite/format.ts) run against the native
+module, against WebAssembly in Node.js and in Chrome.

@@ -86,3 +86,32 @@ jobs:
           "$RUNNER_TEMP/local/bin/pip" install --no-index dist/local/*.whl
           "$RUNNER_TEMP/local/bin/pip" install 'pytest>=8'
           "$RUNNER_TEMP/local/bin/pytest"
+
+  typescript:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.91.0
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18"
+      - name: Install baseline compiler and tools
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang llvm
+          npm ci
+      - name: Check the Rust crates for Node.js and browsers
+        run: node scripts/lint.ts
+      - name: Build all packages
+        run: node scripts/build.ts
+      - name: Check that the native declarations are up to date
+        run: git diff --exit-code -- src/node/binding.d.ts
+      - name: Test gagarchive alone and gagarchive-browser in Chrome
+        run: node scripts/test.ts base
+      - name: Test gagarchive with gagarchive-s3
+        run: node scripts/test.ts s3
