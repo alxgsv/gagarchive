@@ -354,17 +354,10 @@ def test_open_checks_cancellation_before_any_request(restore_server: Server) -> 
 
 FORKED = """
 import os, signal, sys
-from concurrent.futures import ThreadPoolExecutor
 import gagarchive as ga
 from gagarchive import app, s3
 
 URI = "s3://photos/single.gga"
-
-
-def apart(call, *args):
-    # On macOS a thread that has waited in native code cannot do so in a child.
-    with ThreadPoolExecutor(1) as pool:
-        return pool.submit(call, *args).result()
 
 
 def use(client):
@@ -386,15 +379,15 @@ def refused(call, *args):
 signal.alarm(30)
 # The child of a child inherits two unusable runtimes.
 for generation in range(3):
-    client, source = apart(lambda: use(s3.S3Client(region="eu-west-1")))
+    client, source = use(s3.S3Client(region="eu-west-1"))
     child = os.fork()
     if child:
         _, status = os.waitpid(child, 0)
-        apart(use, client)
+        use(client)
         sys.exit(os.waitstatus_to_exitcode(status) and f"child {generation}: {status}")
     signal.alarm(10)
-    apart(refused, client.head, URI)
-    apart(refused, app.verify, source)
+    refused(client.head, URI)
+    refused(app.verify, source)
 """
 
 

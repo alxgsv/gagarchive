@@ -179,8 +179,13 @@ after they have cleaned up. Extraction over HTTP can take as long as the
 
 Local operations work on both sides of `os.fork()`. Do not continue an
 iterator from `list_entries()` or a stream from `Reader.open()` in the other
-process, open it again there. Use S3 for the first time after the fork: a
-child cannot rely on it once the parent has used it.
+process, open it again there.
+
+Create a new `S3Client` in the child. A client of the parent and the sources
+opened with it raise `UnsupportedError` there, and a transfer started in the
+parent cannot continue. On macOS use the `spawn` start method for processes
+that use S3, because the system can stop a forked child that loads the system
+certificates.
 
 ### Resume local packing
 
@@ -208,11 +213,6 @@ resume after a failure, pin object versions and restore from cold storage.
 Each `S3Client` resolves its own profile, region and credentials through the
 standard AWS chain and keeps its own cache. See the
 [AWS setup guide](../docs/aws-setup.md) for the bucket and permissions.
-
-Create a new `S3Client` after `os.fork()`. In the child, a client of the
-parent and the sources opened with it raise `UnsupportedError`, and iterators
-started in the parent cannot continue. On macOS start processes with `spawn`
-instead, because the system can stop a forked child.
 
 ```python
 from gagarchive import s3
