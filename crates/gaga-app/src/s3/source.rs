@@ -33,6 +33,9 @@ struct Pinned {
     client: aws_sdk_s3::Client,
     object: S3Uri,
     etag: String,
+    // A returned "null" still identifies the expected response, but
+    // only an explicit version request should send versionId=null.
+    request_version: Option<String>,
     version: Option<String>,
     length: u64,
 }
@@ -75,19 +78,18 @@ impl Read for S3Body {
 fn get(
     client: &aws_sdk_s3::Client,
     object: &S3Uri,
+    version: Option<&str>,
     pin: Option<(&Pinned, Range<u64>)>,
 ) -> Result<(GetObjectOutput, u64)> {
     let mut request = client
         .get_object()
         .bucket(object.bucket())
-        .key(object.key());
+        .key(object.key())
+        .set_version_id(version.map(str::to_owned));
     if let Some((p, range)) = &pin {
         request = request
             .range(format!("bytes={}-{}", range.start, range.end - 1))
             .if_match(&p.etag);
-        if let Some(version) = p.version.as_deref().filter(|v| *v != "null") {
-            request = request.version_id(version);
-        }
     } else {
         request = request.range("bytes=-64");
     }
@@ -100,8 +102,11 @@ fn get(
             })
             .send()
             .await
-            .map_err(|e| request_error(e, pin.is_some()))
+            .map_err(|e| request_error(e, pin.is_some() || version.is_some()))
     })?;
+    if version.is_some() && output.version_id() != version {
+        return Err(changed());
+    }
     let (actual, length) = output
         .content_range()
         .and_then(content_range)
@@ -134,7 +139,12 @@ pub(super) fn body(output: GetObjectOutput) -> Body {
 
 impl Transport for Pinned {
     fn fetch(&self, range: Range<u64>) -> Result<Body> {
-        let (output, _) = get(&self.client, &self.object, Some((self, range)))?;
+        let (output, _) = get(
+            &self.client,
+            &self.object,
+            self.request_version.as_deref(),
+            Some((self, range)),
+        )?;
         Ok(body(output))
     }
 }
@@ -143,8 +153,19 @@ impl S3Client {
     /// Pin the ETag and, when present, S3 version ID on a signed suffix GET.
     /// No HEAD, LIST, STS identity lookup or restore request is required.
     pub fn open(&self, object: &S3Uri) -> Result<S3Source> {
+        self.open_version(object, None)
+    }
+
+    /// Start range reads on the same version selected for restoration.
+    pub fn open_version(&self, object: &S3Uri, version: Option<&str>) -> Result<S3Source> {
         object.require_key()?;
-        let (output, length) = get(&self.s3, object, None)?;
+        if version == Some("") {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Unsupported,
+                "empty S3 version ID",
+            ));
+        }
+        let (output, length) = get(&self.s3, object, version, None)?;
         let etag = output
             .e_tag
             .filter(|v| strong(v.as_bytes()))
@@ -159,6 +180,9 @@ impl S3Client {
             client: self.s3.clone(),
             object: object.clone(),
             etag,
+            request_version: version
+                .or_else(|| output.version_id.as_deref().filter(|v| *v != "null"))
+                .map(str::to_owned),
             version: output.version_id,
             length,
         };

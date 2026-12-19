@@ -124,9 +124,57 @@ gaga verify photos.gga
 gaga extract photos.gga 2024/birthday.jpg -o ./restored
 ```
 
-The recovered file is `restored/2024/birthday.jpg`. Both `ls` and `extract`
-accept an exact path, a directory such as `2024` to select a subtree, or
-no path for the entire archive. Extraction defaults to the current directory.
+The recovered file is `restored/2024/birthday.jpg`. Extraction preserves
+paths relative to the archive root. The default destination is the current
+directory.
+
+### Selecting entries
+
+`ls` and `extract` take the same paths and glob patterns. Quote patterns so
+your shell passes them to Gaga without expanding local files. Preview the
+selection on a detached index, then use it on the archive.
+
+```sh
+gaga ls photos.ggi '2024/**/*.jpg' '2025/cover.jpg'
+gaga extract photos.gga '2024/**/*.jpg' '2025/cover.jpg' -o ./restored
+gaga extract photos.gga 2024 2025 README.txt -o ./another-copy
+```
+
+| Selector | Matches |
+| --- | --- |
+| No selector | Every entry |
+| `2024` | The named directory and its entire subtree |
+| `2024/*` | Immediate children, including subdirectory entries |
+| `2024/**` | All descendants at every depth |
+| `2024/**/*.jpg` | JPEG names ending in `.jpg` directly in `2024` or below it |
+| `img?.png` | One Unicode character between `img` and `.png` |
+| `202[3-5]/[ab]*` | Direct children beginning with `a` or `b` in those years |
+| `[!0-9]*` | Root names starting with a character outside the digit range |
+
+`*`, `?` and character classes never cross `/`. Use `**` as a whole path
+component. A directory matched by a wildcard selects just that entry.
+Matching is case-sensitive, includes dotfiles and preserves Unicode spelling.
+Within brackets, put a literal hyphen first or last, or escape it as
+`\-`. Use separate ranges such as `[a-z0-9]`. Ambiguous ranges such as
+`[a-b-c]` are rejected.
+To address names containing metacharacters, pass `--literal` for the whole
+selection or escape individual characters with a backslash.
+
+```sh
+gaga ls photos.ggi --literal 'photos/[2024]/image.jpg'
+gaga extract photos.gga 'photos/\[2024\]/image.jpg' -o ./restored
+```
+
+Overlapping matches appear once in archive order. Each exact path must
+exist. Globs may match nothing individually. If the combined selection
+matches nothing, the command exits with code 3. Exact files use direct
+index lookups. Broad patterns can scan the entire index. Only extraction
+reads selected payloads, and `--max-bytes` applies across all selected files.
+
+Rust clients can reuse [`Selection::new`](crates/gaga-app/src/selection.rs)
+with `selection.list(...)` and `selection.extract(...)`. Use
+`Selection::literal` for names returned by a catalog or UI. The original
+single-path `list` and `extract` functions retain literal semantics.
 
 ### Packing
 
@@ -390,7 +438,10 @@ embedded index. `verify` reads all payloads, and `index` requires a local
 
 The first signed range request pins the ETag and available version ID.
 Later reads use `If-Match` and request that specific version when S3
-returns a non-null version ID. Grant [`s3:GetObject` and, for versioned reads,
+returns a non-null version ID. If S3 returns the string `null`, Gaga
+checks that value on subsequent reads and sends `versionId=null` only
+when you explicitly pass `--version-id null`.
+Grant [`s3:GetObject` and, for versioned reads,
 `s3:GetObjectVersion`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 on the intended objects. The CLI checks an explicitly provided index
 against the archive before extraction.
@@ -659,18 +710,77 @@ part receipts, validation and failure handling.
 
 ### Find and restore a file
 
-1. To discover indexes recursively, paginate [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
-   with `Prefix=archives/` and omit `Delimiter`. Filter the returned keys
-   for the `.ggi` suffix in the client.
-2. Search the indexes or a local catalog to find the archive containing
-   the requested path. Keep indexes and catalog backups private if file
-   names or other metadata are sensitive.
-3. For [S3 Glacier Deep Archive](https://docs.aws.amazon.com/AmazonS3/latest/userguide/archival-storage.html),
-   request restoration of the **entire archive object** and wait for the
-   temporary copy. Even a range read of the footer requires restoration.
-4. [Check that the index matches the archive](docs/format-v1.md#63-matching-an-external-index).
-   Then use signed range requests to download just the bytes needed to
-   extract and verify the file.
+S3 Glacier Deep Archive makes the **whole archive object** available
+before any range can be read. File selection happens separately. If you
+have an index, browse it offline or in S3 Standard to find an archive.
+The restore itself requires only its S3 URI.
+
+```sh
+gaga ls photos.ggi '2024/**/*.jpg'
+archive='s3://my-archive/archives/photos.gga'
+gaga restore "$archive" --dry-run --tier bulk --days 7
+```
+
+`--dry-run` sends only [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
+It shows the object size, storage class, version when available, current
+state and proposed action. In `--json` output, `size` is the full archive
+size and `restore_bytes` is zero if no new request is needed. Neither
+field estimates the monetary cost.
+
+**The following restore command can incur AWS charges.** It requests a
+temporary copy. The defaults are `--tier bulk` and `--days 1`. Use
+`--tier standard` for faster retrieval or supply another positive number
+of days. Only the explicit request requires
+[`s3:RestoreObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RestoreObject.html)
+in addition to the read permissions above.
+
+```sh
+gaga restore "$archive" --tier bulk --days 7
+gaga status "$archive" --json
+```
+
+S3 tracks the request. Check status from any authorized machine after
+signing in again. No local job ID, file path or `.ggi` is required.
+`status` reads only metadata. Check `available` before extracting.
+
+| State | Meaning |
+| --- | --- |
+| `online` | The storage class allows immediate reads. |
+| `cold` | No temporary copy or pending request is reported. |
+| `restoring` | S3 is preparing the copy. Check again later. |
+| `restored` | The copy is readable until `expires_at`. |
+| `expired` | S3 returned an expiration date that has passed. |
+
+Once S3 removes the restore header, a previously expired copy looks cold.
+Missing objects, denied access and invalid metadata return errors.
+Temporary restores support Deep Archive and Glacier Flexible Retrieval.
+Archived Intelligent-Tiering objects require a different workflow.
+
+Each `restore` rechecks S3 first. Available and pending copies are left
+alone. The JSON field `state_before` describes that check. An `accepted`
+action means S3 accepted the request. If the response is lost, check
+`status` before trying again. Gaga disables automatic retries of the
+restore submission.
+
+For versioned buckets, pass the same `--version-id` from the preview to
+`restore`, `status` and `extract` to follow that exact version. Without it,
+each invocation starts with the current key. Keep unversioned keys stable
+throughout restoration and extraction.
+
+```sh
+# Once available, use the embedded index even if the .ggi was lost.
+gaga extract "$archive" '2024/**/*.jpg' -o ./restored
+
+# Or read a specific version and match a supplied external index.
+gaga extract "$archive" 2024/birthday.jpg --version-id "$version" \
+  --index-url s3://my-archive/archives/photos.ggi -o ./one-file
+```
+
+The [Rust API](crates/gaga-app/src/s3/restore.rs) exposes
+`S3Client::plan_restore`, `restore` and `restore_status`. Use
+`open_version` to pin a later read. [Index pairing](docs/format-v1.md#63-matching-an-external-index)
+and file verification run during extraction. A metadata check alone cannot
+verify the archive contents.
 
 ### Optional metadata for offline matching
 

@@ -22,6 +22,9 @@ return later to browse or recover a file without using the terminal.
 - [ ] Add offline browsing, search, preview of available content, and
   extraction. For cold files, show the whole restore size, selected file
   size, tier, and expiration. Require an explicit restore action.
+  Query S3 status by archive URI and version on relaunch. Use literal
+  paths for clicked entries and the shared glob selection for patterns.
+  Keep restore separate from local pause, resume and cancel controls.
 
 ## Acceptance
 

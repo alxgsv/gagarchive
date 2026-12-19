@@ -10,12 +10,14 @@ workspace = true
 
 [dependencies]
 gaga-core.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 rustix = { version = "1", features = ["fs"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 
+httpdate = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 sha2 = "0.10"
 hex = { version = "0.4", optional = true }
@@ -30,6 +32,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time"], opti
 http = ["dep:ureq"]
 s3 = [
     "dep:hex",
+    "dep:httpdate",
     "dep:base64",
     "dep:futures-lite",
     "dep:aws-config",

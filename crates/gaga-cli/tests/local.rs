@@ -160,3 +160,74 @@ fn remote_index_requires_http_before_an_output_path() {
         assert_eq!(fs::read_dir(job.path()).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn glob_preview_and_extraction_agree_and_literal_names_are_addressable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for path in [
+        "2024/1.jpg",
+        "2024/sub/🪿.jpg",
+        "2024/[1].jpg",
+        "2024/*.txt",
+        "2024/note.txt",
+        "2025/1.jpg",
+    ] {
+        let file = root.join("src").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, path).unwrap();
+    }
+    gaga(root, &["pack", "src", "-o", "photos.gga", "--index"], 0);
+    let listing = gaga(
+        root,
+        &["ls", "photos.ggi", "2024/**/*.jpg", "2024/1.jpg"],
+        0,
+    );
+    assert_eq!(listing, "2024/1.jpg\n2024/[1].jpg\n2024/sub/🪿.jpg\n");
+    assert_eq!(
+        gaga(root, &["ls", "photos.ggi", "202[4-5]/[1].jpg"], 0),
+        "2024/1.jpg\n2025/1.jpg\n"
+    );
+    assert_eq!(
+        gaga(root, &["ls", "photos.ggi", r"2024/\[1\].jpg"], 0),
+        "2024/[1].jpg\n"
+    );
+    assert_eq!(
+        gaga(root, &["ls", "photos.ggi", "--literal", "2024/*.txt"], 0),
+        "2024/*.txt\n"
+    );
+    assert!(gaga(root, &["ls", "photos.ggi", "*.png"], 3).is_empty());
+    gaga(
+        root,
+        &[
+            "extract",
+            "photos.gga",
+            "2024/**/*.jpg",
+            "2024/1.jpg",
+            "-o",
+            "out",
+        ],
+        0,
+    );
+    for name in listing.lines() {
+        assert_eq!(
+            fs::read_to_string(root.join("out").join(name)).unwrap(),
+            name
+        );
+    }
+    assert!(!root.join("out/2024/note.txt").exists());
+    gaga(
+        root,
+        &[
+            "extract",
+            "photos.gga",
+            "2024/*.txt",
+            "--literal",
+            "-o",
+            "out",
+        ],
+        0,
+    );
+    assert!(root.join("out/2024/*.txt").exists());
+    assert!(!root.join("out/2024/note.txt").exists());
+}

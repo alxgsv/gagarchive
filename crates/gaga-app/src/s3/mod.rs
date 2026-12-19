@@ -1,5 +1,5 @@
 //! Blocking Amazon S3 operations. The SDK signs requests and
-//! refreshes credentials. No operation in this module starts a restoration.
+//! refreshes credentials. Only an explicit call to S3Client::restore can start a restoration.
 
 mod auth;
 mod jobs;
@@ -7,6 +7,10 @@ pub use jobs::{JobFailure, JobPhase, JobStatus, ResumeReport, UploadJobOptions, 
 mod multipart;
 mod recovery;
 pub use recovery::{RecoveryOptions, RecoveryReport};
+mod restore;
+pub use restore::{
+    RestoreAction, RestoreOptions, RestorePlan, RestoreState, RestoreStatus, RestoreTier,
+};
 mod source;
 mod transfer;
 
@@ -112,6 +116,7 @@ pub struct ObjectMetadata {
     pub etag: Option<String>,
     pub storage_class: String,
     pub restore: Option<String>,
+    pub archive_status: Option<String>,
     pub archive_id: Option<String>,
     pub index_sha256: Option<String>,
 }
@@ -154,16 +159,24 @@ fn delete_stage(
 impl S3Client {
     /// Request only metadata, including for objects in Deep Archive.
     pub fn head(&self, object: &S3Uri) -> Result<ObjectMetadata> {
+        self.head_version(object, None)
+    }
+
+    fn head_version(&self, object: &S3Uri, version: Option<&str>) -> Result<ObjectMetadata> {
         object.require_key()?;
         let output = run(async {
             self.s3
                 .head_object()
+                .set_version_id(version.map(str::to_owned))
                 .bucket(&object.bucket)
                 .key(&object.key)
                 .send()
                 .await
-                .map_err(sdk_error)
+                .map_err(|e| auth::request_error(e, version.is_some()))
         })?;
+        if version.is_some() && output.version_id() != version {
+            return Err(crate::remote::changed());
+        }
         let mut metadata = output.metadata.unwrap_or_default();
         Ok(ObjectMetadata {
             size: size(output.content_length)?,
@@ -173,6 +186,7 @@ impl S3Client {
                 .storage_class
                 .map_or_else(|| "STANDARD".to_owned(), |s| s.as_str().to_owned()),
             restore: output.restore,
+            archive_status: output.archive_status.map(|s| s.as_str().to_owned()),
             archive_id: metadata.remove("gagarchive-id"),
             index_sha256: metadata.remove("gagarchive-index-sha256"),
         })

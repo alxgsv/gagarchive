@@ -23,8 +23,9 @@ archives without remembering its bucket, archive name, or storage class.
 - [ ] Map `gaga sync` and `gaga find` to the library. Fetch new or changed indexes,
   keep unchanged ones, and retire missing items only after a successful
   complete scan. Flag stale results during offline use.
-- [ ] Connect a result to the restore workflow. Deleting the catalog must
-  leave archives, external indexes, and job journals intact.
+- [ ] Send the archive URI and version to restore planning and status.
+  Keep selected paths for later extraction in literal mode. Deleting the
+  catalog must leave archives, external indexes and job journals intact.
 
 ## Acceptance
 
@@ -32,5 +33,6 @@ Scan two sources with duplicate paths, offline archives, a renamed pair,
 and enough objects to force pagination. A repeat scan fetches no unchanged
 index bodies. Interrupt a scan and verify prior results survive. Rebuild the
 catalog from scratch and obtain the same results without reading cold data.
-Pass a library search result directly to restore planning. Verify that the
-correct archive version is selected without parsing a display string.
+Use the typed location from a search result to plan a whole-object restore.
+Verify that the correct version is selected and a filename containing
+wildcards is extracted literally without parsing a display string.

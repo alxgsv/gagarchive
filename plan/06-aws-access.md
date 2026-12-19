@@ -49,4 +49,5 @@ client isolation, refresh during a read, version changes, pagination,
 cancellation, archive pairing and typed failures. [CLI tests](../crates/gaga-cli/tests/s3.rs)
 use local endpoints for IMDSv2, container credentials, web identity,
 IAM Identity Center, STS and S3. AWS Login uses a simulated cached session.
-These tests do not sign in to an AWS account or start a restore.
+[Step 09](09-restore.md) adds simulated restore requests and version-specific
+reads to the same fixtures. These tests never contact a live AWS account.

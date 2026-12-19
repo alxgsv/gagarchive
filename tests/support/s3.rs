@@ -15,12 +15,14 @@ pub struct Request {
     pub region: String,
     pub range: Option<String>,
     pub condition: Option<String>,
+    pub restore_xml: Option<String>,
 }
 
 pub struct Server {
     address: SocketAddr,
     worker: Option<JoinHandle<()>>,
     requests: Arc<Mutex<Vec<Request>>>,
+    pub restored: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Server {
@@ -29,7 +31,10 @@ impl Server {
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
+        let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = restored.clone();
         let worker = thread::spawn(move || {
+            let mut pending = false;
             for incoming in listener.incoming() {
                 let mut stream = incoming.unwrap();
                 stream
@@ -81,7 +86,10 @@ impl Server {
                     }
                     (parts[0].to_owned(), parts[2].to_owned())
                 };
+                let restore_xml = (method == "POST" && path.contains("?restore"))
+                    .then(|| String::from_utf8(body).unwrap());
                 let request = Request {
+                    restore_xml,
                     method,
                     path,
                     principal,
@@ -90,12 +98,18 @@ impl Server {
                     condition: headers.get("if-match").cloned(),
                 };
                 log.lock().unwrap().push(request.clone());
-                respond(&mut stream, &request);
+                respond(
+                    &mut stream,
+                    &request,
+                    &mut pending,
+                    ready.load(std::sync::atomic::Ordering::SeqCst),
+                );
             }
         });
         Self {
             address,
             worker: Some(worker),
+            restored,
             requests,
         }
     }
@@ -117,7 +131,7 @@ impl Drop for Server {
     }
 }
 
-fn respond(stream: &mut TcpStream, request: &Request) {
+fn respond(stream: &mut TcpStream, request: &Request, pending: &mut bool, ready: bool) {
     let mut reply = |status: u16, headers: &str, bytes: &[u8]| {
         let _ = write!(
             stream,
@@ -168,6 +182,29 @@ fn respond(stream: &mut TcpStream, request: &Request) {
     if request.principal == "web" {
         return reply(200,"Content-Type: text/xml\r\n",br#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBKEY</AccessKeyId><SecretAccessKey>fixtureOnlySecret</SecretAccessKey><SessionToken>fixtureOnlyToken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#);
     }
+    if request.restore_xml.is_some() {
+        if path == "/photos/cold.gga" {
+            assert!(!request.path.contains("versionId="));
+            return reply(202, "", b"");
+        }
+        assert!(request.path.contains("versionId=original"));
+        if path == "/photos/race.gga" {
+            return reply(
+                409,
+                "",
+                b"<Error><Code>RestoreAlreadyInProgress</Code></Error>",
+            );
+        }
+        if path == "/photos/denied.gga" {
+            return reply(403, "", b"<Error><Code>AccessDenied</Code></Error>");
+        }
+        if path == "/photos/lost.gga" {
+            return;
+        }
+        assert_eq!(path, "/photos/lifecycle.gga");
+        *pending = true;
+        return reply(202, "", b"");
+    }
     if request.method == "POST" {
         return reply(200,"Content-Type: text/xml\r\n",br#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/Backup/host</Arn><Account>123456789012</Account><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"#);
     }
@@ -191,6 +228,29 @@ fn respond(stream: &mut TcpStream, request: &Request) {
     } else {
         include_bytes!("../vectors/single.gga")
     };
+    if request.method == "HEAD" && path != "/photos/cold.gga" && path.ends_with(".gga") {
+        if path == "/photos/missing.gga" {
+            return reply(404, "", b"");
+        }
+        let mut headers = String::from("ETag: \"v1\"\r\nx-amz-version-id: original\r\n");
+        if path != "/photos/online.gga" {
+            headers += "x-amz-storage-class: DEEP_ARCHIVE\r\n";
+        }
+        headers += match path {
+            "/photos/lifecycle.gga" if ready => {
+                "x-amz-restore: ongoing-request=\"false\", expiry-date=\"Thu, 01 Jan 2099 00:00:00 GMT\"\r\n"
+            }
+            "/photos/lifecycle.gga" if *pending => "x-amz-restore: ongoing-request=\"true\"\r\n",
+            "/photos/past.gga" => {
+                "x-amz-restore: ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\"\r\n"
+            }
+            "/photos/bad.gga" => {
+                "x-amz-restore: ongoing-request=\"false\", expiry-date=\"invalid\"\r\n"
+            }
+            _ => "",
+        };
+        return reply(200, &headers, bytes);
+    }
     if request.method == "HEAD" {
         return reply(
             200,
@@ -198,7 +258,11 @@ fn respond(stream: &mut TcpStream, request: &Request) {
             bytes,
         );
     }
-    let fault = if path.contains("denied") {
+    let fault = if request.principal == "EXPIRED" {
+        Some((403, "ExpiredToken"))
+    } else if path == "/photos/lifecycle.gga" && !ready {
+        Some((403, "InvalidObjectState"))
+    } else if path.contains("denied") {
         Some((403, "AccessDenied"))
     } else if path.contains("expired") {
         Some((403, "ExpiredToken"))
@@ -230,6 +294,8 @@ fn respond(stream: &mut TcpStream, request: &Request) {
         ""
     } else if path.contains("swap") && request.condition.is_some() {
         "x-amz-version-id: replaced\r\n"
+    } else if path.contains("null-version") {
+        "x-amz-version-id: null\r\n"
     } else {
         "x-amz-version-id: original\r\n"
     };

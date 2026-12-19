@@ -1,9 +1,9 @@
 use crate::local::{io_errno, io_error, limit, parent, publish, require_free, sidecar_path};
 use crate::{
-    ArchiveOptions, ArchiveSource, CancellationToken, Entry, EntryKind, Error, ErrorKind,
-    IndexReport, OperationContext, Progress, ReadReport, Result,
+    ArchiveOptions, ArchiveSource, CancellationToken, Entry, Error, ErrorKind, IndexReport,
+    OperationContext, Progress, ReadReport, Result, Selection,
 };
-use gaga_core::{ByteSource, FileSource, ReadEntry, Reader};
+use gaga_core::{ByteSource, FileSource, Reader};
 
 use std::io::Write;
 use std::path::Path;
@@ -203,49 +203,14 @@ pub fn index(
     })
 }
 
-pub(crate) fn selected<'a>(
-    reader: &Reader<'a, Source>,
-    first: Option<ReadEntry<'a, Source>>,
-    mut visit: impl FnMut(ReadEntry<'a, Source>) -> Result<()>,
-) -> Result<()> {
-    let mut entries = if let Some(item) = first {
-        if item.metadata().kind == EntryKind::File {
-            return visit(item);
-        }
-        let descendants = reader.entries(&item.metadata().path)?;
-        visit(item)?;
-        descendants
-    } else {
-        reader.entries("")?
-    };
-    while let Some(item) = entries.next_item() {
-        visit(item?)?;
-    }
-    Ok(())
-}
-
-/// Stream entries to the caller, including the selected directory itself.
-/// A detached index never opens its corresponding archive.
+/// Stream a literal path or tree. Use [Selection::list] for multiple paths or globs.
 pub fn list(
     options: &ArchiveOptions,
     path: Option<&str>,
     ctx: &mut OperationContext<'_>,
-    mut visit: impl FnMut(&Entry) -> Result<()>,
+    visit: impl FnMut(&Entry) -> Result<()>,
 ) -> Result<ReadReport> {
-    with_reader(options, &ctx.cancellation.clone(), true, |reader| {
-        let mut progress = Progress::default();
-        let first = path.map(|path| reader.item(path)).transpose()?;
-        selected(reader, first, |item| {
-            ctx.cancellation.check()?;
-            visit(item.metadata())?;
-            progress.completed_entries += 1;
-            ctx.report(progress)
-        })?;
-        Ok(ReadReport {
-            info: reader.info().clone(),
-            progress,
-        })
-    })
+    Selection::literal(path)?.list(options, ctx, visit)
 }
 
 /// Validate all file data and compare the complete sibling index when present.

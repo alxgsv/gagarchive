@@ -3,6 +3,8 @@
 
 mod archive;
 mod extract;
+mod selection;
+pub use selection::Selection;
 #[cfg(feature = "http")]
 pub mod http;
 mod job;

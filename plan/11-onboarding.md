@@ -19,7 +19,9 @@ location without placing long-lived AWS keys in a shell profile.
   for routine use.
 - [ ] Explain storage, request, retrieval, and transfer charges, retention
   terms, and the tradeoff between archive size and restore cost. Explain
-  how incomplete-upload cleanup affects the recovery window.
+  how incomplete-upload cleanup affects the recovery window. Show how to
+  preview with `restore --dry-run`, authorize `s3:RestoreObject` separately,
+  then check `status` and extract files with quoted globs or `--literal`.
 - [ ] Expose separate inspect, plan, and apply operations in the Application
   API. Return account, region, prefix, storage classes, configuration changes,
   and required permissions as structured data. Preserve unrelated settings.

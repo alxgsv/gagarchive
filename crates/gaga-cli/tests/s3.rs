@@ -257,7 +257,12 @@ fn sdk_reads_existing_login_and_identity_center_sessions() {
 fn object_keys_checked_before_resolving_credentials_or_opening_archive() {
     let server = Server::start();
     let root = tempfile::tempdir().unwrap();
-    for args in [["head", "s3://photos"], ["ls", "s3://photos/"]] {
+    for args in [
+        ["head", "s3://photos"],
+        ["ls", "s3://photos/"],
+        ["status", "s3://photos/album.ggi"],
+        ["restore", "s3://photos/album.ggi"],
+    ] {
         run(
             command(&server, root.path()).env_remove("AWS_REGION"),
             &args,
@@ -297,4 +302,155 @@ fn explicit_profile_respects_retry_limit_during_sso_lookup() {
         9,
     );
     assert_eq!(server.trace().len(), 1);
+}
+
+#[test]
+fn restore_and_extract_across_sessions_without_a_local_job_or_index() {
+    let server = Server::start();
+    let first = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let archive = "s3://photos/lifecycle.gga";
+    let invoke = |root: &Path, key: &str, args: &[&str]| {
+        let stdout = run(
+            env_keys(&mut command(&server, root))
+                .env("AWS_ACCESS_KEY_ID", key)
+                .arg("--json"),
+            args,
+            0,
+        );
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap()
+    };
+    let plan = invoke(first.path(), "FIRST", &["restore", archive, "--dry-run"]);
+    assert_eq!(plan["restore_bytes"], 301);
+    assert_eq!(plan["state_before"], "cold");
+    assert_eq!(plan["action"], "would_request");
+    assert_eq!(plan["tier"], "bulk");
+    assert_eq!(plan["days"], 1);
+    assert_eq!(server.trace().len(), 1);
+    assert_eq!(server.trace()[0].method, "HEAD");
+    assert_eq!(
+        invoke(first.path(), "FIRST", &["restore", archive, "--days", "7"])["action"],
+        "accepted"
+    );
+    drop(first);
+    let root = other.path();
+    run(
+        env_keys(&mut command(&server, root)).env("AWS_ACCESS_KEY_ID", "EXPIRED"),
+        &["extract", archive, "a", "-o", "out"],
+        10,
+    );
+    let pending = invoke(
+        root,
+        "RENEWED",
+        &["status", archive, "--version-id", "original"],
+    );
+    assert_eq!(pending["state"], "restoring");
+    assert_eq!(pending["available"], false);
+    assert_eq!(
+        invoke(root, "RENEWED", &["restore", archive])["action"],
+        "already_in_progress"
+    );
+    assert!(
+        server
+            .trace()
+            .iter()
+            .filter(|r| r.method == "GET")
+            .all(|r| r.principal == "EXPIRED")
+    );
+    run(
+        env_keys(&mut command(&server, root)),
+        &["extract", archive, "*", "-o", "out"],
+        13,
+    );
+    assert!(!root.join("out").exists());
+    server
+        .restored
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ready = invoke(root, "RENEWED", &["status", archive]);
+    assert_eq!(ready["available"], true);
+    assert_eq!(ready["state"], "restored");
+    assert!(ready["expires_at"].as_str().unwrap().contains("2099"));
+    let result = invoke(
+        root,
+        "RENEWED",
+        &[
+            "extract",
+            archive,
+            "**/a",
+            "a",
+            "--version-id",
+            "original",
+            "-o",
+            "out",
+        ],
+    );
+    assert_eq!(result["entries"], 1);
+    assert_eq!(std::fs::read(root.join("out/a")).unwrap(), b"abc");
+    assert!(!root.join(".local/state/gaga/jobs").exists());
+    let trace = server.trace();
+    assert!(
+        trace
+            .iter()
+            .all(|r| r.path.starts_with("/photos/lifecycle.gga"))
+    );
+    let posts: Vec<_> = trace.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(posts.len(), 1);
+    let xml = posts[0].restore_xml.as_ref().unwrap();
+    assert!(xml.contains("<Days>7</Days>") && xml.contains("<Tier>Bulk</Tier>"));
+    let reads: Vec<_> = trace
+        .iter()
+        .filter(|r| r.method == "GET" && r.principal == "RENEWED")
+        .collect();
+    assert!(!reads.is_empty());
+    assert!(
+        reads
+            .iter()
+            .all(|r| r.range.is_some() && r.path.contains("versionId=original"))
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|r| r.range.as_deref() == Some("bytes=32-34"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn invalid_restore_arguments_never_submit_requests() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["restore", "s3://photos/lifecycle.gga", "a"],
+        vec!["restore", "s3://photos/lifecycle.gga", "--days", "0"],
+        vec![
+            "restore",
+            "s3://photos/lifecycle.gga",
+            "--tier",
+            "expedited",
+        ],
+        vec!["restore-plan", "album.ggi", "a"],
+    ] {
+        run(env_keys(&mut command(&server, root.path())), &args, 2);
+    }
+    run(
+        env_keys(&mut command(&server, root.path())),
+        &["restore", "s3://photos/album.ggi"],
+        5,
+    );
+    assert!(server.trace().is_empty());
+}
+
+#[test]
+fn empty_version_is_rejected_before_loading_aws_settings() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    for operation in ["ls", "verify", "extract", "status", "restore"] {
+        run(
+            command(&server, root.path()).env_remove("AWS_REGION"),
+            &[operation, "s3://photos/album.gga", "--version-id", ""],
+            5,
+        );
+    }
+    assert!(server.trace().is_empty());
 }

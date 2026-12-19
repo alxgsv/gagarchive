@@ -51,7 +51,7 @@ order. The dependencies in each step identify work that can start earlier.
 | [06](06-aws-access.md) | Access S3 using a profile or a workload role |
 | [07](07-direct-s3.md) | Pack straight to S3 and publish the external index |
 | [08](08-resumability.md) | Resume interrupted local and S3 jobs |
-| [09](09-restore.md) | Restore a cold archive and extract a selected file |
+| [09](09-restore.md) | Restore an S3 archive and select files with paths or globs |
 | [10](10-catalog.md) | Search across sources using a rebuildable local catalog |
 | [11](11-onboarding.md) | Set up a personal archive with a guide or a wizard |
 | [12](12-desktop.md) | Run the same workflows in a desktop app |

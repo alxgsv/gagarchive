@@ -24,6 +24,10 @@ run a resumable directory upload without launching `gaga`.
 features as [S3](07-direct-s3.md), [jobs](08-resumability.md),
 [restore](09-restore.md), and [catalogs](10-catalog.md) become available.
 
+- [ ] Share literal and glob selections between listing and extraction.
+  Expose restore planning, explicit submission and status by S3 archive
+  and version independently of selected paths and local jobs.
+
 - [ ] Bind `gaga-app` for directory packing, index generation, listing,
   safe extraction, and verification.
   Pass the whole request to Rust so a directory upload needs no Python loop

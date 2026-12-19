@@ -45,7 +45,9 @@ Run `cargo test --frozen -p gaga-app --test local` first, then
 [fixture tree](tests/support/local.rs). Set `TMPDIR` to choose a writable
 location for test workspaces.
 The CLI tests invoke the compiled binary and compare its listing and
-error handling with the public API. The disk exhaustion test uses a
+error handling with the public API. Run
+`cargo test --frozen -p gaga-app --test selection` to check glob matching,
+literal names, duplicate suppression and safe extraction. The disk exhaustion test uses a
 SQLite page limit to trigger `SQLITE_FULL` without filling the host disk.
 
 On macOS, two opt-in tests exercise real `ENOSPC` during local packing
@@ -93,6 +95,11 @@ the cryptographic signature. Tests use generated profiles and simulated
 sessions in isolated subprocesses or inject test clients. Keep AWS service
 endpoints, metadata endpoints and credential caches isolated from developer
 settings. Never print SDK errors, request authorization headers or tokens.
+
+Restore tests use the same loopback fixture. Check that previews and status
+send only HEAD, an explicit request sends at most one restore POST, and
+a later process can extract with refreshed credentials. Tests cover
+both versioned and unversioned keys without real AWS requests.
 
 The [multipart endpoint](tests/support/upload.rs) reconstructs uploaded
 objects and validates part checksums, completion order and conditions.

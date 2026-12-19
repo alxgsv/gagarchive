@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gaga_app::{
-    ArchiveOptions, Compression, EntryKind, Error, ErrorKind, ExtractOptions, Limits,
-    OperationContext, PackJobs, PackOptions, Progress, Result,
+    ArchiveOptions, Compression, EntryKind, Error, ErrorKind, Limits, OperationContext, PackJobs,
+    PackOptions, Progress, Result, Selection,
 };
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -59,6 +59,35 @@ impl Aws {
 }
 
 #[derive(Args)]
+struct Paths {
+    /// Exact paths, directory trees or quoted globs. Omit to select everything.
+    #[arg(value_name = "PATH", value_parser = entry_selector)]
+    paths: Vec<String>,
+    /// Treat every path literally, including *, ? and brackets.
+    #[arg(long)]
+    literal: bool,
+}
+
+// A second URI cannot be an archive entry. Reject it at the argument
+// boundary so malformed commands follow the signed URL redaction path.
+fn entry_selector(value: &str) -> std::result::Result<String, &'static str> {
+    if value.contains("://") {
+        return Err("expected an archive path or pattern");
+    }
+    Ok(value.to_owned())
+}
+
+impl Paths {
+    fn selection(self) -> Result<Selection> {
+        if self.literal {
+            Selection::literal(self.paths)
+        } else {
+            Selection::new(self.paths)
+        }
+    }
+}
+
+#[derive(Args)]
 struct Archive {
     /// Archive or index path, including enabled remote transports.
     archive: PathBuf,
@@ -69,6 +98,10 @@ struct Archive {
     #[cfg(any(feature = "http", feature = "s3"))]
     #[arg(long, conflicts_with = "embedded_only")]
     index_url: Option<String>,
+    /// Pin the primary S3 object to this version.
+    #[cfg(feature = "s3")]
+    #[arg(long)]
+    version_id: Option<String>,
 }
 
 fn remote_url(path: &std::path::Path) -> Option<&str> {
@@ -96,17 +129,27 @@ fn require_local(path: &std::path::Path, message: &'static str) -> Result<()> {
 
 impl Archive {
     fn options(self, limits: Limits, _aws: &Aws) -> Result<ArchiveOptions> {
+        #[cfg(feature = "s3")]
+        if self.version_id.is_some() && s3_uri(&self.archive).is_none() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "--version-id requires an S3 object",
+            ));
+        }
         let mut options = if let Some(uri) = s3_uri(&self.archive) {
             #[cfg(feature = "s3")]
             {
                 let object = gaga_app::s3::S3Uri::parse_object(uri)?;
+                if self.version_id.as_deref() == Some("") {
+                    return Err(Error::new(ErrorKind::Unsupported, "empty S3 version ID"));
+                }
                 let index = self
                     .index_url
                     .as_deref()
                     .map(gaga_app::s3::S3Uri::parse_object)
                     .transpose()?;
                 let client = _aws.client()?;
-                let object = client.open(&object)?;
+                let object = client.open_version(&object, self.version_id.as_deref())?;
                 let index = index.as_ref().map(|i| client.open(i)).transpose()?;
                 ArchiveOptions::s3(object, index)
             }
@@ -191,6 +234,31 @@ enum Command {
     /// Show S3 metadata without requesting object data or restoration.
     #[cfg(feature = "s3")]
     Head { object: String },
+    /// Check archive availability and expiry with S3 metadata only.
+    #[cfg(feature = "s3")]
+    Status {
+        archive: String,
+        /// Address a specific S3 object version instead of the current key.
+        #[arg(long)]
+        version_id: Option<String>,
+    },
+    /// Request a temporary copy of an entire S3 archive. Charges may apply.
+    #[cfg(feature = "s3")]
+    Restore {
+        archive: String,
+        /// Address a specific S3 object version instead of the current key.
+        #[arg(long)]
+        version_id: Option<String>,
+        /// Preview the request with HEAD only.
+        #[arg(long)]
+        dry_run: bool,
+        /// Retrieval tier (default bulk).
+        #[arg(long, value_parser = ["bulk", "standard"])]
+        tier: Option<String>,
+        /// Temporary copy duration in days (default 1).
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        days: Option<i32>,
+    },
     /// List S3 objects recursively under a prefix.
     #[cfg(feature = "s3")]
     Objects {
@@ -254,22 +322,24 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// List an archive, offline .ggi, file or subtree.
+    /// List matching entries in an archive or offline .ggi.
     Ls {
         #[command(flatten)]
         source: Archive,
-        path: Option<String>,
+        #[command(flatten)]
+        paths: Paths,
     },
     /// Check all entries, payloads and any associated external index.
     Verify {
         #[command(flatten)]
         source: Archive,
     },
-    /// Extract one file, a subtree or the entire archive without overwrites.
+    /// Extract matching entries without overwrites.
     Extract {
         #[command(flatten)]
         source: Archive,
-        path: Option<String>,
+        #[command(flatten)]
+        paths: Paths,
         /// Target directory, defaulting to the current directory.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -445,6 +515,25 @@ fn resume_upload(
     )
 }
 
+#[cfg(feature = "s3")]
+fn describe_restore(archive: &str, status: &gaga_app::s3::RestoreStatus) -> String {
+    let meta = &status.object;
+    let mut text = format!(
+        "{} ({} bytes, {}, {})",
+        safe_text(archive),
+        meta.size,
+        safe_text(&meta.storage_class),
+        status.state.as_str()
+    );
+    if let Some(version) = &meta.version_id {
+        text.push_str(&format!(", version {}", safe_text(version)));
+    }
+    if let Some(expiry) = status.expiration() {
+        text.push_str(&format!(", expires {expiry}"));
+    }
+    text
+}
+
 fn run(cli: Cli) -> Result<()> {
     let mut limits = Limits::default();
     if let Some(n) = cli.max_bytes {
@@ -501,6 +590,99 @@ fn run(cli: Cli) -> Result<()> {
                     info.size,
                     safe_text(&info.storage_class),
                     safe_text(info.restore.as_deref().unwrap_or("absent"))
+                ),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Status {
+            archive,
+            version_id,
+        } => {
+            let object = gaga_app::s3::S3Uri::parse_object(&archive)?;
+            object.validate_restore_target(version_id.as_deref())?;
+            let status = cli
+                .aws
+                .client()?
+                .restore_status(&object, version_id.as_deref())?;
+            let expiry = status.expiration();
+            emit(
+                &mut out,
+                cli.json,
+                json!({
+                    "archive": archive, "state":status.state.as_str(), "available":status.state.available(),
+                    "size":status.object.size, "storage_class":status.object.storage_class,
+                    "version_id":status.object.version_id, "archive_id":status.object.archive_id,
+                    "etag":status.object.etag, "expires_at":expiry
+                }),
+                format_args!("{}", describe_restore(&archive, &status)),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Restore {
+            archive,
+            version_id,
+            dry_run,
+            tier,
+            days,
+        } => {
+            use gaga_app::s3::{RestoreAction, RestoreOptions, RestoreTier, S3Uri};
+            let object = S3Uri::parse_object(&archive)?;
+            object.validate_restore_target(version_id.as_deref())?;
+            let mut options = RestoreOptions::default();
+            if let Some(tier) = tier {
+                options.tier = if tier == "standard" {
+                    RestoreTier::Standard
+                } else {
+                    RestoreTier::Bulk
+                };
+            }
+            if let Some(days) = days {
+                options.days = days;
+            }
+            let client = cli.aws.client()?;
+            let plan = if dry_run {
+                client.plan_restore(&object, version_id.as_deref(), options)?
+            } else {
+                client.restore(&object, version_id.as_deref(), options, &ctx.cancellation)?
+            };
+            let (action, message) = match plan.action {
+                RestoreAction::WouldRequest => (
+                    "would_request",
+                    "Would restore the entire archive. Charges may apply.",
+                ),
+                RestoreAction::Accepted => (
+                    "accepted",
+                    "S3 accepted the restore request. Check availability with gaga status.",
+                ),
+                RestoreAction::AlreadyInProgress => {
+                    ("already_in_progress", "Restore already in progress.")
+                }
+                RestoreAction::AlreadyAvailable => {
+                    ("already_available", "Archive already available.")
+                }
+            };
+            let meta = &plan.before.object;
+            let expiry = plan.before.expiration();
+            let parameters = if matches!(
+                plan.action,
+                RestoreAction::WouldRequest | RestoreAction::Accepted
+            ) {
+                format!(", tier {}, days {}", options.tier.as_str(), options.days)
+            } else {
+                String::new()
+            };
+            emit(
+                &mut out,
+                cli.json,
+                json!({
+                    "archive":archive,"dry_run":dry_run,"action":action,"state_before":plan.before.state.as_str(),
+                    "size":meta.size,"storage_class":meta.storage_class,"version_id":meta.version_id,
+                    "archive_id":meta.archive_id,"etag":meta.etag,"expires_at":expiry,
+                    "restore_bytes":plan.restore_bytes(),"tier":options.tier.as_str(),"days":options.days
+                }),
+                format_args!(
+                    "{}{parameters}. {message}",
+                    describe_restore(&archive, &plan.before)
                 ),
             )
         }
@@ -776,6 +958,8 @@ fn run(cli: Cli) -> Result<()> {
                 embedded_only: true,
                 #[cfg(any(feature = "http", feature = "s3"))]
                 index_url: None,
+                #[cfg(feature = "s3")]
+                version_id: None,
             }
             .options(limits, &cli.aws)?;
             let result = gaga_app::index(&options, output.as_deref(), &mut ctx)?;
@@ -790,10 +974,9 @@ fn run(cli: Cli) -> Result<()> {
                 ),
             )
         }
-        Command::Ls { source, path } => {
-            gaga_app::list(
+        Command::Ls { source, paths } => {
+            paths.selection()?.list(
                 &source.options(limits, &cli.aws)?,
-                path.as_deref(),
                 &mut ctx,
                 |entry| {
                     let directory = entry.kind == EntryKind::Directory;
@@ -824,18 +1007,17 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Extract {
             source,
-            path,
+            paths,
             output,
         } => {
             if let Some(path) = &output {
                 local_output(path)?;
             }
-            let mut options = ExtractOptions::from_archive(source.options(limits, &cli.aws)?);
-            options.path = path;
-            if let Some(output) = output {
-                options.destination = output;
-            }
-            let result = gaga_app::extract(&options, &mut ctx)?;
+            let result = paths.selection()?.extract(
+                &source.options(limits, &cli.aws)?,
+                &output.unwrap_or_else(|| ".".into()),
+                &mut ctx,
+            )?;
             emit(
                 &mut out,
                 cli.json,

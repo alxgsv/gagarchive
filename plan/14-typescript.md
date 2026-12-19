@@ -28,6 +28,10 @@ also use the transport contract from [05](05-http.md).
 features as [S3](07-direct-s3.md), [jobs](08-resumability.md),
 [restore](09-restore.md), and [catalogs](10-catalog.md) become available.
 
+- [ ] Share literal and glob selections between listing and extraction.
+  Expose restore planning, explicit submission and status by S3 archive
+  and version independently of selected paths and local jobs.
+
 - [ ] Expose directory packing, index generation, listing, verification,
   safe extraction, upload, restoration, source search, and resumable jobs
   through `gaga-app`. Keep traversal, compression, retries, and scheduling

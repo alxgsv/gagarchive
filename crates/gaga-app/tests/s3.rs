@@ -313,3 +313,215 @@ fn rejects_nonadjacent_continuation_token_cycles() -> Result<()> {
     assert_eq!(origin.trace().len(), 3);
     Ok(())
 }
+
+#[test]
+fn restore_is_explicit_pinned_and_reconciled_from_s3() -> Result<()> {
+    let server = fixture::Server::start();
+    let client = client(&server);
+    let archive: S3Uri = "s3://photos/lifecycle.gga".parse()?;
+    let options = RestoreOptions {
+        tier: RestoreTier::Standard,
+        days: 7,
+    };
+    let token = CancellationToken::default();
+    let plan = client.plan_restore(&archive, None, options)?;
+    assert_eq!(plan.action, RestoreAction::WouldRequest);
+    assert_eq!(plan.before.state, RestoreState::Cold);
+    assert_eq!(plan.restore_bytes(), 301);
+    assert_eq!(server.trace().len(), 1);
+    assert_eq!(server.trace()[0].method, "HEAD");
+    let cancelled = CancellationToken::default();
+    cancelled.cancel();
+    assert_eq!(
+        client
+            .restore(&archive, None, options, &cancelled)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        client.restore(&archive, None, options, &token)?.action,
+        RestoreAction::Accepted
+    );
+    let version = Some("original");
+    let pending = client.restore(&archive, version, options, &token)?;
+    assert_eq!(pending.before.state, RestoreState::Restoring);
+    assert_eq!(pending.action, RestoreAction::AlreadyInProgress);
+    assert_eq!(pending.restore_bytes(), 0);
+    server.restored.store(true, Ordering::SeqCst);
+    let ready = client.restore(&archive, version, options, &token)?;
+    assert_eq!(ready.before.state, RestoreState::Restored);
+    assert!(ready.before.state.available());
+    assert_eq!(ready.action, RestoreAction::AlreadyAvailable);
+    assert_eq!(
+        ready.before.expiration().as_deref(),
+        Some("Thu, 01 Jan 2099 00:00:00 GMT")
+    );
+    let trace = server.trace();
+    assert!(
+        trace
+            .iter()
+            .all(|r| r.path.starts_with("/photos/lifecycle.gga") && r.method != "GET")
+    );
+    let posts: Vec<_> = trace.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(posts.len(), 1);
+    let xml = posts[0].restore_xml.as_ref().unwrap();
+    assert!(
+        xml.contains("<Days>7</Days>") && xml.contains("<Tier>Standard</Tier>"),
+        "{xml}"
+    );
+    assert!(
+        trace[2..]
+            .iter()
+            .all(|r| r.path.contains("versionId=original"))
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_distinguishes_invalid_unavailable_expired_online_and_racing_objects() -> Result<()> {
+    let server = fixture::Server::start();
+    let s3 = client(&server);
+    let token = CancellationToken::default();
+    let uri = |name: &str| S3Uri::parse_object(&format!("s3://photos/{name}")).unwrap();
+    let restore = |name: &str| s3.restore(&uri(name), None, RestoreOptions::default(), &token);
+    assert_eq!(
+        restore("album.ggi").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert!(
+        s3.plan_restore(
+            &uri("lifecycle.gga"),
+            None,
+            RestoreOptions {
+                days: 0,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(server.trace().is_empty());
+    assert_eq!(
+        restore("online.gga")?.action,
+        RestoreAction::AlreadyAvailable
+    );
+    assert_eq!(
+        restore("missing.gga").unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+    assert_eq!(
+        restore("bad.gga").unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+    let old = s3.plan_restore(&uri("past.gga"), None, Default::default())?;
+    assert_eq!(old.before.state, RestoreState::Expired);
+    assert_eq!(old.action, RestoreAction::WouldRequest);
+    assert_eq!(
+        s3.restore(
+            &uri("lifecycle.gga"),
+            Some("other"),
+            Default::default(),
+            &token
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::SourceChanged
+    );
+    assert!(server.trace().iter().all(|r| r.method == "HEAD"));
+    assert_eq!(
+        restore("race.gga")?.action,
+        RestoreAction::AlreadyInProgress
+    );
+    assert_eq!(
+        AwsError::from_error(&restore("denied.gga").unwrap_err()),
+        Some(AwsError::AccessDenied)
+    );
+    assert!(restore("lost.gga").is_err());
+    assert_eq!(
+        server
+            .trace()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/photos/lost.gga"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn unversioned_restore_does_not_fabricate_a_version() -> Result<()> {
+    let server = fixture::Server::start();
+    let s3 = client(&server);
+    let archive = "s3://photos/cold.gga".parse()?;
+    let report = s3.restore(
+        &archive,
+        None,
+        RestoreOptions::default(),
+        &CancellationToken::default(),
+    )?;
+    assert_eq!(report.action, RestoreAction::Accepted);
+    assert_eq!(report.before.object.version_id, None);
+    let trace = server.trace();
+    assert_eq!(trace.len(), 2);
+    assert_eq!(trace[0].method, "HEAD");
+    assert_eq!(trace[1].method, "POST");
+    assert!(trace.iter().all(|r| !r.path.contains("versionId=")));
+    Ok(())
+}
+
+#[test]
+fn requested_version_must_match_before_fetching_the_index() -> Result<()> {
+    let server = fixture::Server::start();
+    let s3 = client(&server);
+    let archive = "s3://photos/album.gga".parse()?;
+    let err = s3.open_version(&archive, Some("expected")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SourceChanged);
+    let trace = server.trace();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].range.as_deref(), Some("bytes=-64"));
+    assert!(trace[0].path.contains("versionId=expected"));
+    Ok(())
+}
+
+#[test]
+fn null_version_is_only_sent_when_explicitly_requested() -> Result<()> {
+    for explicit in [false, true] {
+        let server = fixture::Server::start();
+        let s3 = client(&server);
+        let object = "s3://photos/null-version.gga".parse()?;
+        let source = if explicit {
+            s3.open_version(&object, Some("null"))?
+        } else {
+            s3.open(&object)?
+        };
+        let mut bytes = Vec::new();
+        Reader::open(&source, Default::default())?.read_to("a", &mut bytes)?;
+        assert_eq!(bytes, b"abc");
+        let requests = server.trace();
+        assert!(requests.len() > 1);
+        for (n, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.path.contains("versionId="),
+                explicit,
+                "{}",
+                request.path
+            );
+            if explicit {
+                assert!(request.path.contains("versionId=null"));
+            }
+            assert_eq!(request.condition.as_deref(), (n > 0).then_some("\"v1\""));
+        }
+    }
+    // A changed response version must still fail even with an unchanged ETag.
+    let server = fixture::Server::start();
+    let object = "s3://photos/null-version-swap.gga".parse()?;
+    let error = client(&server).open(&object).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::SourceChanged);
+    assert!(
+        server
+            .trace()
+            .iter()
+            .all(|r| !r.path.contains("versionId="))
+    );
+    Ok(())
+}

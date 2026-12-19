@@ -335,3 +335,31 @@ fn precondition_failure_without_a_pinned_version_is_a_transport_failure() {
     assert_eq!(server.requests()[0].condition, None);
     assert_eq!(error.kind(), ErrorKind::Unavailable);
 }
+
+#[test]
+fn overlapping_globs_read_a_selected_payload_once_and_skip_other_files() -> Result<()> {
+    let server = Server::start(
+        include_bytes!("../../../tests/vectors/mixed.gga"),
+        |_, _| {},
+    );
+    let archive = ArchiveOptions::http(HttpSource::open(&server.url)?, None);
+    let selection = Selection::new(["**/b", "[b]"])?;
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    selection.list(&archive, &mut ctx, |entry| {
+        assert_eq!(entry.path, "b");
+        Ok(())
+    })?;
+    let before = ranges(&server);
+    assert!(
+        !before
+            .iter()
+            .any(|r| r.starts_with("bytes=32-") || r.starts_with("bytes=35-"))
+    );
+    let temp = tempfile::tempdir().unwrap();
+    selection.extract(&archive, temp.path(), &mut ctx)?;
+    assert_eq!(&ranges(&server)[before.len()..], ["bytes=35-44"]);
+    assert!(!temp.path().join("a").exists());
+    assert_eq!(std::fs::read(temp.path().join("b")).unwrap().len(), 64);
+    Ok(())
+}

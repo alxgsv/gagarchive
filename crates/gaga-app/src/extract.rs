@@ -1,8 +1,8 @@
-use crate::archive::{selected, with_reader};
+use crate::archive::with_reader;
 use crate::local::{io_error, limit, open_child, os_error};
 use crate::{
-    Entry, EntryKind, Error, ErrorKind, ExtractOptions, OperationContext, Progress, ReadReport,
-    Result,
+    ArchiveOptions, Entry, EntryKind, Error, ErrorKind, ExtractOptions, OperationContext, Progress,
+    ReadReport, Result, Selection,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::collections::BTreeMap;
@@ -182,65 +182,94 @@ impl Drop for Pending<'_> {
 /// Extract verified files under a directory, preserving the full relative path.
 /// Each file is published independently. Earlier files can remain after a failure.
 pub fn extract(options: &ExtractOptions, ctx: &mut OperationContext<'_>) -> Result<ReadReport> {
-    let token = ctx.cancellation.clone();
-    with_reader(&options.archive, &token, false, |reader| {
-        let limits = options.archive.limits.read;
-        let path = options.path.as_deref();
-        let first = path.map(|path| reader.item(path)).transpose()?;
-        if first.is_none() {
-            reader.verify_index()?;
-        }
-        let mut target = Target {
-            root: output_root(&options.destination)?,
-            directories: BTreeMap::new(),
-            budget: limits.max_directory_bytes,
-        };
-        if let Some(path) = path {
-            for (i, _) in path.match_indices('/') {
-                let entry = reader.lookup(&path[..i]).map_err(|error| {
-                    if error.kind() == ErrorKind::NotFound {
-                        Error::new(ErrorKind::Malformed, "missing parent directory")
-                    } else {
-                        error
-                    }
-                })?;
-                if entry.kind != EntryKind::Directory {
-                    return Err(Error::new(
-                        ErrorKind::Malformed,
-                        "expected a parent directory",
-                    ));
-                }
-                target.directory(&entry, true)?;
+    Selection::literal(options.path.as_deref())?.extract(
+        &options.archive,
+        &options.destination,
+        ctx,
+    )
+}
+
+impl Selection {
+    /// Extract each selected entry once, preserving the full relative path.
+    pub fn extract(
+        &self,
+        archive: &ArchiveOptions,
+        destination: &Path,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<ReadReport> {
+        let token = ctx.cancellation.clone();
+        with_reader(archive, &token, false, |reader| {
+            let limits = archive.limits.read;
+            if self.all() {
+                reader.verify_index()?;
             }
-        }
-        let mut progress = Progress::default();
-        selected(reader, first, |item| {
-            token.check()?;
-            let entry = item.metadata();
-            if entry.kind == EntryKind::Directory {
-                target.directory(entry, false)?;
-            } else {
-                let total = progress
-                    .output_bytes
-                    .checked_add(entry.original_size)
-                    .filter(|&n| n <= limits.max_output_bytes)
-                    .ok_or_else(|| limit("bound extracted bytes"))?;
-                let dir = target.parent(&entry.path)?;
-                let mut pending = Pending::new(&dir)?;
-                item.read_to(&mut pending.file)?;
+            let open = || -> Result<Target> {
+                Ok(Target {
+                    root: output_root(destination)?,
+                    directories: BTreeMap::new(),
+                    budget: limits.max_directory_bytes,
+                })
+            };
+            let mut target = if self.all() { Some(open()?) } else { None };
+            let mut progress = Progress::default();
+            self.visit(reader, &token, |item| {
                 token.check()?;
-                restore(&pending.file, entry.mode, entry.mtime_ns)?;
-                pending.publish(basename(&entry.path))?;
-                progress.input_bytes += entry.stored_size;
-                progress.output_bytes = total;
+                let entry = item.metadata();
+                let target = match &mut target {
+                    Some(target) => target,
+                    slot => slot.insert(open()?),
+                };
+                let path = &entry.path;
+                // A glob can skip any number of parent directories. Only
+                // materialize ancestors of matches, using verified metadata.
+                if !self.all() {
+                    for (i, _) in path.match_indices('/') {
+                        if target.directories.contains_key(&path[..i]) {
+                            continue;
+                        }
+                        let entry = reader.lookup(&path[..i]).map_err(|error| {
+                            if error.kind() == ErrorKind::NotFound {
+                                Error::new(ErrorKind::Malformed, "missing parent directory")
+                            } else {
+                                error
+                            }
+                        })?;
+                        if entry.kind != EntryKind::Directory {
+                            return Err(Error::new(
+                                ErrorKind::Malformed,
+                                "expected a parent directory",
+                            ));
+                        }
+                        target.directory(&entry, true)?;
+                    }
+                }
+                if entry.kind == EntryKind::Directory {
+                    target.directory(entry, false)?;
+                } else {
+                    let total = progress
+                        .output_bytes
+                        .checked_add(entry.original_size)
+                        .filter(|&n| n <= limits.max_output_bytes)
+                        .ok_or_else(|| limit("bound extracted bytes"))?;
+                    let dir = target.parent(&entry.path)?;
+                    let mut pending = Pending::new(&dir)?;
+                    item.read_to(&mut pending.file)?;
+                    token.check()?;
+                    restore(&pending.file, entry.mode, entry.mtime_ns)?;
+                    pending.publish(basename(&entry.path))?;
+                    progress.input_bytes += entry.stored_size;
+                    progress.output_bytes = total;
+                }
+                progress.completed_entries += 1;
+                ctx.report(progress)
+            })?;
+            if let Some(target) = target {
+                target.finish(ctx)?;
             }
-            progress.completed_entries += 1;
-            ctx.report(progress)
-        })?;
-        target.finish(ctx)?;
-        Ok(ReadReport {
-            info: reader.info().clone(),
-            progress,
+            Ok(ReadReport {
+                info: reader.info().clone(),
+                progress,
+            })
         })
-    })
+    }
 }

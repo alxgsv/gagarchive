@@ -8,7 +8,8 @@ user can complete a local archive and recovery cycle without cloud setup.
 - [x] Implement public `pack`, `index`, `list`, `verify`, and `extract`
   operations in `gaga-app`. Accept typed options, including explicit
   destinations and resource limits. Return structured results. Support
-  individual paths, a subtree, and the whole archive.
+  individual paths, a subtree, and the whole archive. [Step 09](09-restore.md)
+  adds reusable selections with multiple exact paths and globs.
 - [x] Walk the source tree, report omissions, include empty directories,
   and exclude outputs and job files. Build a disk-backed inventory sorted
   by path bytes with sizes, modes, timestamps, and source identities.
