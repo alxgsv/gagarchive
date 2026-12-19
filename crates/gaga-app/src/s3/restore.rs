@@ -230,6 +230,7 @@ impl S3Client {
         plan.action = run(async {
             let response = self
                 .s3
+                .get()?
                 .restore_object()
                 .bucket(archive.bucket())
                 .key(archive.key())

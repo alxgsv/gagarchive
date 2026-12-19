@@ -183,6 +183,7 @@ impl UploadJobs {
         input: Input<'_>,
         aws: AwsOptions,
     ) -> Result<String> {
+        let config = client.s3.get()?.config();
         let id = dir
             .path()
             .file_name()
@@ -230,7 +231,7 @@ impl UploadJobs {
                 plan.storage_class.as_str(),
                 aws.profile,
                 aws.region
-                    .or_else(|| client.s3.config().region().map(|r| r.as_ref().to_owned()))
+                    .or_else(|| config.region().map(|r| r.as_ref().to_owned()))
             ],
         )
         .map_err(sql)?;

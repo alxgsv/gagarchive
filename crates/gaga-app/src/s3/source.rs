@@ -1,5 +1,5 @@
 use super::auth::{request_error, run};
-use super::{S3Client, S3Uri, size};
+use super::{ProcessLocal, S3Client, S3Uri, size};
 use crate::Result;
 use crate::remote::{
     Body, Remote, Transport, changed, content_range, read_body, strong, unavailable,
@@ -30,7 +30,7 @@ impl fmt::Debug for S3Source {
 }
 
 struct Pinned {
-    client: aws_sdk_s3::Client,
+    client: ProcessLocal<aws_sdk_s3::Client>,
     object: S3Uri,
     etag: String,
     // A returned "null" still identifies the expected response, but
@@ -140,7 +140,7 @@ pub(super) fn body(output: GetObjectOutput) -> Body {
 impl Transport for Pinned {
     fn fetch(&self, range: Range<u64>) -> Result<Body> {
         let (output, _) = get(
-            &self.client,
+            self.client.get()?,
             &self.object,
             self.request_version.as_deref(),
             Some((self, range)),
@@ -165,7 +165,7 @@ impl S3Client {
                 "empty S3 version ID",
             ));
         }
-        let (output, length) = get(&self.s3, object, version, None)?;
+        let (output, length) = get(self.s3.get()?, object, version, None)?;
         let etag = output
             .e_tag
             .filter(|v| strong(v.as_bytes()))

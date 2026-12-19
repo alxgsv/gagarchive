@@ -196,6 +196,11 @@ Each `S3Client` resolves its own profile, region and credentials through the
 standard AWS chain and keeps its own cache. See the
 [AWS setup guide](../docs/aws-setup.md) for the bucket and permissions.
 
+Create a new `S3Client` after `os.fork()`. In the child, a client of the
+parent and the sources opened with it raise `UnsupportedError`, and iterators
+started in the parent cannot continue. On macOS start processes with `spawn`
+instead, because the system can stop a forked child.
+
 ```python
 from gagarchive import s3
 

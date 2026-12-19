@@ -312,7 +312,7 @@ impl TransferPlan {
             &self.index
         };
         let mut parts = Multipart::begin(
-            &client.s3,
+            client.s3.get()?,
             object,
             token,
             &self.job_dir,
@@ -327,7 +327,7 @@ impl TransferPlan {
         parts.complete(length)
     }
     fn remove_stage(&self, client: &S3Client, stage: Published) -> Result<()> {
-        super::delete_stage(&client.s3, &self.stage, stage.etag, stage.version)
+        super::delete_stage(client.s3.get()?, &self.stage, stage.etag, stage.version)
     }
 }
 
@@ -455,9 +455,9 @@ impl Transfer {
         let token = ctx.cancellation.clone();
         token.check()?;
         plan.check_space()?;
-        multipart::check_free(&client.s3, &plan.archive)?;
+        multipart::check_free(client.s3.get()?, &plan.archive)?;
         token.check()?;
-        multipart::check_free(&client.s3, &plan.index)?;
+        multipart::check_free(client.s3.get()?, &plan.index)?;
         if let Input::Upload(old) = &source {
             old.verify(&token)?;
         }
@@ -468,7 +468,7 @@ impl Transfer {
             .open(job.path().join("index.stage"))
             .map_err(io_error("create local index"))?;
         let mut parts = Multipart::begin(
-            &client.s3,
+            client.s3.get()?,
             &plan.archive,
             &token,
             &plan.job_dir,

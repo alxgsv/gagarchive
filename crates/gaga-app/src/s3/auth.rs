@@ -1,4 +1,4 @@
-use super::{AwsOptions, S3Client};
+use super::{AwsOptions, ProcessLocal, S3Client};
 use crate::remote::{changed, unavailable};
 use crate::{Error, ErrorKind, Result};
 use aws_config::{BehaviorVersion, Region, SdkConfig};
@@ -95,19 +95,46 @@ pub(super) fn request_error<E: ProvideErrorMetadata + StdError + 'static>(
     }
 }
 
+// A forked child inherits the runtime of its parent without the threads that
+// drive it. It can neither use nor drop such a runtime, because dropping would
+// join those threads. Keep it and append one for the child.
+struct Executor {
+    process: u32,
+    runtime: std::io::Result<Runtime>,
+    child: OnceLock<Box<Executor>>,
+}
+
+impl Executor {
+    fn current() -> Result<&'static Runtime> {
+        static FIRST: OnceLock<Box<Executor>> = OnceLock::new();
+        let process = std::process::id();
+        let mut next = &FIRST;
+        loop {
+            let executor = next.get_or_init(|| {
+                Box::new(Self {
+                    process,
+                    runtime: tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build(),
+                    child: OnceLock::new(),
+                })
+            });
+            if executor.process == process {
+                return executor
+                    .runtime
+                    .as_ref()
+                    .map_err(|_| unavailable("start AWS runtime"));
+            }
+            next = &executor.child;
+        }
+    }
+}
+
 // Keep the SDK executor alive for response streams. No identity, settings or
 // credentials are shared here. All clients own their own SDK configuration.
 pub(super) fn run<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
-    static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
-    let rt = RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map_err(|_| unavailable("start AWS runtime"))?;
+    let rt = Executor::current()?;
     // Poll on the caller's blocking thread, including inside spawn_blocking.
     // The private runtime drives timers and I/O without nesting Tokio block_on.
     let _guard = rt.enter();
@@ -217,14 +244,17 @@ impl S3Client {
             ));
         }
         Ok(Self {
-            s3: aws_sdk_s3::Client::new(config),
-            sts: Some(aws_sdk_sts::Client::new(config)),
+            s3: ProcessLocal::new(aws_sdk_s3::Client::new(config)),
+            sts: Some(ProcessLocal::new(aws_sdk_sts::Client::new(config))),
         })
     }
 
     /// Use an existing S3 client. Account lookup requires a shared SDK config.
     pub fn from_client(s3: aws_sdk_s3::Client) -> Self {
-        Self { s3, sts: None }
+        Self {
+            s3: ProcessLocal::new(s3),
+            sts: None,
+        }
     }
 
     /// Look up the caller through STS. Setup also uses this operation to
@@ -236,6 +266,7 @@ impl S3Client {
                 "identity lookup requires an STS client",
             )
         })?;
+        let sts = sts.get()?;
         let result = run(async { sts.get_caller_identity().send().await.map_err(sdk_error) })?;
         Ok(super::Identity {
             account: result
