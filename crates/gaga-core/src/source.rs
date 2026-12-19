@@ -16,6 +16,12 @@ pub trait ByteSource {
     fn open_payload(&self, _range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
         Ok(None)
     }
+
+    /// Called after each decompressed chunk of at most 64 KiB, because a single
+    /// read can expand to gigabytes. Return an error to stop the operation.
+    fn checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl ByteSource for [u8] {
@@ -87,6 +93,13 @@ pub trait AsyncByteSource {
     fn blocking_payload(&self, _range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
         Ok(None)
     }
+
+    /// Called after each decompressed chunk of at most 64 KiB, because a single
+    /// read can expand to gigabytes. Suspend to let other work run, or return
+    /// an error to stop the operation.
+    fn checkpoint_async(&self) -> impl Future<Output = Result<()>> {
+        std::future::ready(Ok(()))
+    }
 }
 
 impl<T: ByteSource + ?Sized> AsyncByteSource for T {
@@ -98,6 +111,9 @@ impl<T: ByteSource + ?Sized> AsyncByteSource for T {
     }
     fn blocking_payload(&self, range: std::ops::Range<u64>) -> Result<Option<PayloadStream>> {
         self.open_payload(range)
+    }
+    async fn checkpoint_async(&self) -> Result<()> {
+        self.checkpoint()
     }
 }
 

@@ -1,0 +1,34 @@
+[package]
+name = "gaga-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The macros of napi-rs generate unsafe code and allow it there. Everything
+# written by hand stays safe, as in the other crates.
+[lints.rust]
+unsafe_code = "deny"
+
+[lib]
+crate-type = ["cdylib"]
+# Only Node.js can load the module, so the tests are in ../../tests.
+test = false
+
+[dependencies]
+gaga-core.workspace = true
+gaga-app.workspace = true
+gaga-js-common.workspace = true
+napi = { version = "3", default-features = false, features = ["napi6", "tokio_rt"] }
+napi-derive = { version = "3", features = ["type-def"] }
+tempfile = "3"
+tokio.workspace = true
+
+[build-dependencies]
+napi-build = "2"
+
+[features]
+# gagarchive has the default features. gagarchive-s3 adds s3.
+default = ["http"]
+http = ["gaga-app/http"]
+s3 = ["gaga-app/s3"]

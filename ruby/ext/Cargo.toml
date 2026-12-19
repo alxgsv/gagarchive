@@ -1,0 +1,35 @@
+[package]
+name = "gaga-ruby"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Only src/gvl.rs may contain unsafe code. It calls the one function of Ruby
+# that magnus does not wrap.
+[lints.rust]
+unsafe_code = "deny"
+
+[lib]
+name = "native"
+crate-type = ["cdylib"]
+# Only Ruby can load the module, so the tests are in ../tests.
+test = false
+
+[dependencies]
+gaga-core.workspace = true
+gaga-app.workspace = true
+magnus = { version = "0.9", default-features = false, features = ["bytes"] }
+ouroboros = { version = "0.18", default-features = false, features = ["std"] }
+rb-sys = "0.9.130"
+tempfile = "3"
+uuid = "1"
+
+[build-dependencies]
+rb-sys-env = "0.2"
+
+[features]
+# gagarchive has the default features. gagarchive-s3 adds s3.
+default = ["http"]
+http = ["gaga-app/http"]
+s3 = ["gaga-app/s3"]

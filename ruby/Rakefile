@@ -1,0 +1,139 @@
+# frozen_string_literal: true
+
+# Builds both gems and tests them as installed gems. Needs no other gems than
+# those that come with Ruby.
+#
+#   rake            Build both gems and run all checks and tests
+#   PROFILE=dev     Use a debug build of the native module
+#   CARGO=/path     Use another Cargo
+
+require "digest"
+require "rbconfig"
+require_relative "lib/gagarchive/version"
+
+ABI = RUBY_VERSION[/\A\d+\.\d+/]
+CARGO = ENV.fetch("CARGO", "cargo")
+PROFILE = ENV.fetch("PROFILE", "release")
+OUTPUT = File.join("target", PROFILE == "dev" ? "debug" : PROFILE)
+LIBRARY = "#{OUTPUT}/libnative.#{RbConfig::CONFIG["SOEXT"]}".freeze
+MODULE = "#{ABI}/native.#{RbConfig::CONFIG["DLEXT"]}".freeze
+
+Package = Data.define(:name, :gemspec, :native, :features) do
+  def gem = "pkg/#{name}.gem"
+end
+BASE = Package.new("gagarchive", "gagarchive.gemspec", "lib/gagarchive/#{MODULE}", [])
+S3 = Package.new("gagarchive-s3", "s3/gagarchive-s3.gemspec", "s3/lib/gagarchive_s3/#{MODULE}",
+                 %w[--features s3])
+# A variant for tests, without HTTP. It must not be published.
+LOCAL = Package.new("gagarchive-local", "gagarchive.gemspec", BASE.native, %w[--no-default-features])
+
+def compile(package)
+  # rb-sys must see the Ruby that runs this file.
+  sh({ "RUBY" => RbConfig.ruby }, CARGO, "build", "--locked", "--profile", PROFILE,
+     "--package", "gaga-ruby", *package.features)
+  mkdir_p File.dirname(package.native)
+  # macOS remembers the signature of a file that is overwritten in place.
+  rm_f package.native
+  cp LIBRARY, package.native
+end
+
+def build_gem(package)
+  compile(package)
+  mkdir_p "pkg"
+  rm_f package.gem
+  target = File.expand_path(package.gem)
+  chdir(File.dirname(package.gemspec)) do
+    sh RbConfig.ruby, "-S", "gem", "build", File.basename(package.gemspec),
+       "--output", target
+  end
+end
+
+# Install gems into a directory of their own and make sure that they contain
+# the modules that were just built.
+def install_gems(name, packages)
+  dir = File.expand_path("tests/gems/#{name}")
+  rm_rf dir
+  sh gem_environment(dir), RbConfig.ruby, "-S", "gem", "install", "--local", "--no-document",
+     *packages.map(&:gem)
+  packages.each do |package|
+    installed = Dir.glob("#{dir}/gems/*/#{package.native.delete_prefix("s3/")}")
+    next if installed.map { |file| Digest::SHA256.file(file) } == [Digest::SHA256.file(package.native)]
+
+    abort "#{package.gem} does not contain the fresh build"
+  end
+  dir
+end
+
+# Variables that make Ruby find the installed gems and those that come with it.
+def gem_environment(dir)
+  { "GEM_HOME" => dir, "GEM_PATH" => [dir, Gem.default_dir].join(File::PATH_SEPARATOR),
+    "RUBYLIB" => nil, "RUBYOPT" => nil, "BUNDLE_GEMFILE" => nil }
+end
+
+# Run each file in its own process, so that a crash or a hang is a failure.
+def run_tests(name, packages, env = {}, files = Dir.glob("tests/test_*.rb"))
+  dir = install_gems(name, packages)
+  files = Dir.glob(ENV["TEST"]) if ENV["TEST"]
+  failed = files.sort.reject do |file|
+    puts "== #{name}: #{file}"
+    pid = spawn(gem_environment(dir).merge(env), RbConfig.ruby, "-w", file, *ENV["TESTOPTS"]&.split)
+    watch = Thread.new { sleep(600) && Process.kill(:KILL, pid) }
+    Process.wait(pid)
+    watch.kill
+    $?.success?
+  end
+  abort "failed: #{failed.join(", ")}" unless failed.empty?
+end
+
+task :interop do
+  sh CARGO, "build", "--locked", "--package", "gaga-ruby-interop"
+end
+
+desc "Build the gem gagarchive"
+task(:base) { build_gem(BASE) }
+
+desc "Build the gem gagarchive-s3"
+task(:s3) { build_gem(S3) }
+
+desc "Build both gems for this Ruby into pkg"
+task build: %i[base s3]
+
+namespace :test do
+  desc "Test gagarchive alone"
+  task(base: %i[interop base]) { run_tests("base", [BASE]) }
+
+  desc "Test gagarchive with gagarchive-s3"
+  task(s3: %i[interop build]) { run_tests("s3", [BASE, S3], { "GAGARCHIVE_TEST_S3" => "1" }) }
+
+  desc "Test a build without networking"
+  task(local: :interop) do
+    build_gem(LOCAL)
+    run_tests("local", [LOCAL])
+  ensure
+    # Do not leave this module where the next gem would pick it up.
+    rm_f [LOCAL.native, LOCAL.gem]
+  end
+
+  desc "Check the signatures against what the tests pass and receive"
+  task(types: %i[interop build]) do
+    env = { "GAGARCHIVE_TEST_S3" => "1", "RBS_TEST_TARGET" => "Gagarchive,Gagarchive::*",
+            "RBS_TEST_OPT" => "-I sig", "RBS_TEST_LOGLEVEL" => "error", "RBS_TEST_RAISE" => "true",
+            "RUBYOPT" => "-rrbs/test/setup" }
+    run_tests("s3", [BASE, S3], env, %w[format app s3].map { |name| "tests/test_#{name}.rb" })
+  end
+end
+
+desc "Test every variant"
+task test: %w[test:base test:s3 test:types]
+
+desc "Check the signatures themselves"
+task :rbs do
+  sh RbConfig.ruby, "-S", "rbs", "-I", "sig", "validate"
+end
+
+desc "Remove everything that was built"
+task :clean do
+  rm_rf %w[target pkg tests/gems] + Dir.glob("{lib/gagarchive,s3/lib/gagarchive_s3}/[0-9]*")
+end
+
+task default: %i[rbs test]

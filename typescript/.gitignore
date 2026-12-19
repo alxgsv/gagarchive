@@ -1,0 +1,8 @@
+/target/
+/dist/
+/src/wasm/
+/src/native/
+/packages/*/dist/
+/packages/*/native/
+node_modules/
+/packages/*/README.md

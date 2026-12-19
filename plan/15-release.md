@@ -13,7 +13,7 @@ data. A library author can identify the exact format revision it implements.
 
 Ship `gaga`, `gaga-core` and `gaga-app` after steps 01–09 and 11.
 Use explicit paths and S3 URIs throughout. Keep the desktop app, catalog,
-Python and TypeScript out of the first release criteria.
+Python, Ruby and TypeScript out of the first release criteria.
 
 ## Work
 
@@ -60,5 +60,5 @@ cloud results. A release does not claim an untested recovery path.
 - [ ] When [cross-archive search](10-catalog.md) ships, delete and rebuild
   its catalog from the indexes without losing saved locations or jobs.
 - [ ] Extend the operation and compatibility matrices for [Python](13-python.md),
-  [Node.js and browsers](14-typescript.md). Run native bindings without
-  the `gaga` binary and test browser-specific limits.
+  [Node.js and browsers](14-typescript.md) and [Ruby](17-ruby.md). Run native
+  bindings without the `gaga` binary and test browser-specific limits.

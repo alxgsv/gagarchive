@@ -102,6 +102,10 @@ impl ByteSource for Source {
             read(buffer)
         })))
     }
+    fn checkpoint(&self) -> Result<()> {
+        self.token.check()?;
+        self.file.checkpoint()
+    }
 }
 
 fn check_count(reader: &Reader<'_, Source>, options: &ArchiveOptions) -> Result<()> {
@@ -229,4 +233,56 @@ pub fn verify(options: &ArchiveOptions, ctx: &mut OperationContext<'_>) -> Resul
             progress,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cancel after the last read that the archive needs.
+    struct Last(Vec<u8>, CancellationToken);
+
+    impl ByteSource for Last {
+        fn byte_len(&self) -> u64 {
+            self.0.byte_len()
+        }
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+            self.0.read_exact_at(offset, buffer)
+        }
+        fn open_payload(
+            &self,
+            range: std::ops::Range<u64>,
+        ) -> Result<Option<gaga_core::PayloadStream>> {
+            let token = self.1.clone();
+            let data = self.0[range.start as usize..range.end as usize].to_vec();
+            Ok(Some(Box::new(move |buffer| {
+                buffer.copy_from_slice(&data);
+                token.cancel();
+                Ok(())
+            })))
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_inside_one_compressed_block() {
+        let mut archive = Vec::new();
+        let mut writer = gaga_core::Writer::new(&mut archive, Default::default()).unwrap();
+        let zeros = std::io::Read::take(std::io::repeat(0), 4 << 20);
+        let entry = writer
+            .add_file("a", Default::default(), gaga_core::Codec::Zstandard, zeros)
+            .unwrap();
+        assert!(entry.stored_size < 64 << 10);
+        writer.finish().unwrap();
+
+        let token = CancellationToken::default();
+        let source = Source {
+            file: Box::new(Last(archive, token.clone())),
+            token,
+        };
+        let reader = Reader::open(&source, Default::default()).unwrap();
+        let mut output = Vec::new();
+        let error = reader.read_to("a", &mut output).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert!((1..=64 << 10).contains(&output.len()), "{}", output.len());
+    }
 }

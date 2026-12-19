@@ -1,0 +1,22 @@
+[package]
+name = "gaga-js-interop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The helper needs no Python. Both bindings test against the same program.
+[[bin]]
+name = "gaga-js-interop"
+path = "../../../python/interop/src/main.rs"
+
+[dependencies]
+gaga-core.workspace = true
+gaga-app.workspace = true
+base64 = "0.23"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"

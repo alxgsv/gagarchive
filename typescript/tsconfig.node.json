@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["es2024", "esnext.disposable"],
+    "types": ["node"],
+    "outDir": "packages/gagarchive/dist"
+  },
+  "include": ["src/node", "src/shared"]
+}

@@ -1,0 +1,95 @@
+module Gagarchive
+  # Pack directories, list, verify and safely extract archives.
+  module App
+    type compression = :auto | :store | :zstd
+    type archive = Gagarchive::path | Source
+
+    def self.pack: (Gagarchive::path source, Gagarchive::path destination, ?index: bool, ?compression: compression, ?max_inventory_bytes: Integer?, ?limits: Limits?, ?cancel: CancellationToken?) ?{ (Progress) -> void } -> PackReport
+    def self.build_index: (archive archive, ?Gagarchive::path? destination, ?limits: Limits?, ?cancel: CancellationToken?) ?{ (Progress) -> void } -> IndexReport
+    def self.list_entries: (archive archive, ?Selection? selection, ?batch_size: Integer, ?limits: Limits?, ?cancel: CancellationToken?) -> Enumerator[Entry, untyped]
+                         | (archive archive, ?Selection? selection, ?batch_size: Integer, ?limits: Limits?, ?cancel: CancellationToken?) { (Entry) -> void } -> nil
+    def self.verify: (archive archive, ?limits: Limits?, ?cancel: CancellationToken?) ?{ (Progress) -> void } -> ReadReport
+    def self.extract: (archive archive, Gagarchive::path destination, ?Selection? selection, ?limits: Limits?, ?cancel: CancellationToken?) ?{ (Progress) -> void } -> ReadReport
+
+    # Any thread can cancel. A cancelled token stays cancelled.
+    class CancellationToken
+      def self.new: () -> CancellationToken
+      def cancel: () -> nil
+      def cancelled?: () -> bool
+    end
+
+    class Limits
+      def self.new: (?max_entries: Integer?, ?max_output_bytes: Integer?, ?max_root_bytes: Integer?, ?max_directory_bytes: Integer?) -> Limits
+    end
+
+    class Selection
+      def self.new: (Array[String] patterns) -> Selection
+      def self.literal: (Array[String] paths) -> Selection
+    end
+
+    class Source
+      def self.local: (Gagarchive::path path, ?embedded_only: bool) -> Source
+      def self.http: (String url, ?index_url: String?, ?suffix_bytes: Integer?, ?timeout: Numeric?, ?retries: Integer?) -> Source
+    end
+
+    class Progress < Data
+      attr_reader completed_entries: Integer
+      attr_reader input_bytes: Integer
+      attr_reader output_bytes: Integer
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class PackReport < Data
+      attr_reader archive_id: String
+      attr_reader archive_size: Integer
+      attr_reader index_size: Integer
+      attr_reader entries: Integer
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class IndexReport < Data
+      attr_reader destination: String
+      attr_reader info: ArchiveInfo
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class ReadReport < Data
+      attr_reader info: ArchiveInfo
+      attr_reader progress: Progress
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class PackJobStatus < Data
+      attr_reader id: String
+      attr_reader phase: Symbol
+      attr_reader running: bool
+      attr_reader pause_requested: bool
+      attr_reader completed_entries: Integer
+      attr_reader total_entries: Integer
+      attr_reader durable_bytes: Integer
+      attr_reader destination: String
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class PackJobs
+      def initialize: (Gagarchive::path root) -> void
+      def create: (Gagarchive::path source, Gagarchive::path destination, ?index: bool, ?compression: compression, ?max_inventory_bytes: Integer?, ?limits: Limits?, ?cancel: CancellationToken?) -> PackJob
+      def open: (String id) -> PackJob
+      def list: () -> Array[PackJobStatus]
+    end
+
+    class PackJob
+      attr_reader id: String
+      def initialize: (untyped native, String id) -> void
+      def status: () -> PackJobStatus
+      def pause: () -> nil
+      def resume: (?cancel: CancellationToken?) ?{ (Progress) -> void } -> PackReport
+      def cancel: () -> nil
+    end
+  end
+end

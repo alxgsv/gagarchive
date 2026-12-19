@@ -1,0 +1,46 @@
+[package]
+name = "gaga-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+# Keep PyO3 and the Python build out of the Rust workspace.
+[workspace]
+members = ["interop"]
+resolver = "3"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+gaga-core = { path = "../crates/gaga-core" }
+gaga-app = { path = "../crates/gaga-app" }
+pyo3 = { version = "0.30", features = ["abi3-py310", "uuid"] }
+self_cell = "1"
+tempfile = "3"
+uuid = "1"
+
+[features]
+# gagarchive has the default features. gagarchive-s3 adds s3, see s3/pyproject.toml.
+default = ["http"]
+http = ["gaga-app/http"]
+s3 = ["gaga-app/s3"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Hashing and compression dominate the tests. Debug information of the AWS SDK
+# would dominate the size of the build directory.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# With the default release stripping of Rust 1.91, macOS 27 refuses to load
+# the library and reports a misaligned LINKEDIT string pool. The linker drops
+# the symbols instead, see build.rs.
+[profile.release]
+strip = false
+lto = "fat"
+codegen-units = 1

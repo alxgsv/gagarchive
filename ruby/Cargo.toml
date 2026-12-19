@@ -1,0 +1,28 @@
+# Keep magnus, rb-sys and their need for Ruby out of the Rust workspace.
+[workspace]
+members = ["ext", "interop"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+gaga-core = { path = "../crates/gaga-core" }
+gaga-app = { path = "../crates/gaga-app" }
+
+# Hashing and compression dominate the tests. Debug information of the AWS SDK
+# would dominate the size of the build directory.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# With the default release stripping of Rust 1.91, macOS 27 refuses to load
+# the library and reports a misaligned LINKEDIT string pool. The linker drops
+# the symbols instead, see ext/build.rs.
+[profile.release]
+strip = false
+lto = "fat"
+codegen-units = 1

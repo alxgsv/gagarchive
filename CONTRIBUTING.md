@@ -203,6 +203,148 @@ bytes and verify the complete archive. See the [streaming measurements](plan/03-
 Change the generator before updating vectors. Run it without `--check`
 to regenerate the files and review the manifest and binary changes together.
 
+## Python bindings
+
+[python](python/README.md) is a separate Cargo workspace with its own
+lockfile, so building the Rust crates needs no Python. It produces two wheels
+from one crate. `gagarchive` has the default features. `gagarchive-s3`, defined
+in [python/s3](python/s3/pyproject.toml), adds S3 and replaces the native
+module of the first one when both are installed. Their versions come from
+`python/Cargo.toml`. Update the pins in both `pyproject.toml` files with it.
+
+The bindings add no operations of their own. Change `gaga-core` or `gaga-app`
+first, then bind the result. Update the
+[type stubs](python/gagarchive/_native.pyi) with every change.
+
+Run these commands from `python/`. The tests use the installed wheel, a small
+[Rust helper](python/interop/src/main.rs) and the loopback fixtures above.
+They refuse to run against the source directory or with `gaga` on `PATH`.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install maturin mypy pytest
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p gaga-python --features s3 -- -D warnings
+.venv/bin/maturin build --locked --out dist
+(cd s3 && ../.venv/bin/maturin build --locked --out ../dist)
+cargo build --locked -p gaga-python-interop
+.venv/bin/pip install --force-reinstall dist/*.whl
+.venv/bin/mypy
+.venv/bin/stubtest gagarchive
+.venv/bin/pytest
+```
+
+Tests of S3 are skipped without `gagarchive-s3`. Run `pytest` in an
+environment with only `gagarchive` as well. It also runs the code in the
+[README](python/README.md) and the [example](python/examples/write.py).
+
+Keep shared dependencies in step with the root lockfile. A packing job
+resumes only with the Zstandard version that started it. Compare release
+builds with the [benchmark](python/tests/bench.py), which reports the
+[overhead](plan/13-python.md#overhead).
+
+## TypeScript bindings
+
+[typescript](typescript/README.md) is a separate Cargo and npm workspace with
+its own lockfiles, so building the Rust crates needs no Node.js. It produces
+three packages. `gagarchive` has the default features. `gagarchive-s3` adds S3
+and replaces the native module of the first one when both are installed in
+exactly the same version. `gagarchive-browser` holds the reader of `gaga-core`
+as WebAssembly. Their versions appear in `typescript/Cargo.toml` and in every
+`package.json`. A test compares them.
+
+The bindings add no operations of their own. Change `gaga-core` or `gaga-app`
+first, then bind the result.
+
+- [crates/common](typescript/crates/common/src/lib.rs) connects callbacks of
+  JavaScript to the reader. The [native](typescript/crates/native/src/lib.rs)
+  and the [WebAssembly](typescript/crates/wasm/src/lib.rs) modules use it.
+- [src/shared](typescript/src/shared/index.ts) is the reader and the Fetch
+  adapter of both platforms. Keep Node.js out of it and out of `src/browser`.
+- The build generates
+  [binding.d.ts](typescript/src/node/binding.d.ts) from the native module, and
+  the compiler checks `src/node` against it. Commit its changes.
+
+The browser package needs Clang and `llvm-ar` with WebAssembly support, because
+Zstandard is C code. The tools of Xcode lack it. On macOS run
+`brew install llvm`. Install the Rust target with
+`rustup target add wasm32-unknown-unknown`. With a Rust that does not come from
+rustup, the build compiles the standard library itself and also needs
+`wasm-ld` from `brew install lld`.
+
+Run these commands from `typescript/` with Node.js 22.18 or newer and Chrome.
+
+```sh
+npm ci
+node scripts/lint.ts
+node scripts/build.ts
+node scripts/test.ts base
+node scripts/test.ts s3
+```
+
+`scripts/test.ts` installs the packed packages into `tests/` and checks that
+they are the fresh build. It then compiles strict consumers and runs the tests,
+including the examples of the [README](typescript/README.md). They use the Rust
+helper of the Python bindings and the loopback fixtures above, and refuse to
+run with `gaga` on `PATH`. While you work, build only what changed, as in
+`node scripts/build.ts types`, which only compiles TypeScript, or
+`node scripts/build.ts node --debug`.
+
+The [portable cases](typescript/tests/suite/format.ts) run against the native
+module, against WebAssembly in Node.js and in Chrome.
+
+## Ruby bindings
+
+[ruby](ruby/README.md) is a separate Cargo workspace with its own lockfile, so
+building the Rust crates needs no Ruby. It produces two gems from one crate.
+`gagarchive` has the default features. `gagarchive-s3`, defined in
+[ruby/s3](ruby/s3/gagarchive-s3.gemspec), adds S3 and replaces the native
+module of the first one when both are installed in exactly the same version.
+The version appears in `ruby/Cargo.toml`, `lib/gagarchive/version.rb` and
+`s3/lib/gagarchive_s3.rb`. A test compares them.
+
+The bindings add no operations of their own. Change `gaga-core` or `gaga-app`
+first, then bind the result. Update the [signatures](ruby/sig/gagarchive.rbs)
+with every change.
+
+An exception in Ruby skips the rest of a C or Rust function. Therefore native
+code never calls Ruby code. It returns a request, such as "read 64 KiB at this
+offset", and the [Ruby part](ruby/lib/gagarchive/backend.rb) answers it.
+
+- [session.rs](ruby/ext/src/session.rs) runs short operations on the calling
+  thread without the VM lock. [task.rs](ruby/ext/src/task.rs) runs the
+  Application API on native threads.
+- [gvl.rs](ruby/ext/src/gvl.rs) is the only module with unsafe code. Wait and
+  compute only through it, because it lets Ruby interrupt the work.
+- [fork.rs](ruby/ext/src/fork.rs) ties handles to their process. Check it
+  before taking a lock that a thread of the parent may have held.
+
+Building needs libclang. On macOS set
+`LIBCLANG_PATH=$(brew --prefix llvm)/lib` if it is not found. Run these
+commands from `ruby/` with the Ruby to build for. They need only gems that
+come with Ruby.
+
+```sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p gaga-ruby --features s3 -- -D warnings
+rake rbs
+rake test:base
+rake test:s3
+rake test:types
+```
+
+Each task builds the gems, installs them into `tests/gems` and checks that they
+contain the fresh build. The tests refuse to run against the source directory
+or with `gaga` on `PATH`. They use the Rust helper of the Python bindings and
+the loopback fixtures above. `rake test:types` compares the signatures with
+every call that the tests make. `TEST=tests/test_app.rb` selects a file,
+`TESTOPTS="-n /pack/"` selects tests and `PROFILE=dev` builds faster.
+
+Keep shared dependencies in step with the root lockfile. A packing job
+resumes only with the Zstandard version that started it. Compare release
+builds with the [benchmark](ruby/tests/bench.rb), which reports the
+[overhead](plan/17-ruby.md#overhead).
+
 ## License of contributions
 
 By submitting a contribution, you agree to license it under the same

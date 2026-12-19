@@ -21,7 +21,7 @@ application can use either API directly, with no installed `gaga` executable.
 
 ```text
 Rust CLI and desktop ────────────► gaga-app ─────► gaga-core
-Python and Node.js bindings ────► either public API
+Bindings ───────────────────────► either public API
 Browser reader ─────────────────► gaga-core via WebAssembly
 ```
 
@@ -67,6 +67,7 @@ from an archive URI and optional index with no local search catalog.
 | [10](10-catalog.md) | Add optional cross-archive search with a rebuildable local catalog |
 | [13](13-python.md) | Bind both APIs for Python |
 | [14](14-typescript.md) | Bind both APIs for Node.js and the reader for browsers |
+| [17](17-ruby.md) | Bind both APIs for Ruby |
 
 Reuse the release checks in [15](15-release.md) for each later artifact.
 

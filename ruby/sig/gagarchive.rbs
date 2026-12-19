@@ -1,0 +1,184 @@
+# Reads and writes Gagarchive files and packs directories.
+module Gagarchive
+  VERSION: String
+
+  # The native module has no signatures. Only this library uses it.
+  Native: untyped
+
+  type path = String | _ToPath
+
+  # Any object that reads like IO. Short reads are fine.
+  interface _Input
+    def read: (Integer length) -> String?
+  end
+
+  interface _Seekable
+    def read: (Integer length) -> String?
+    def seek: (Integer offset, ?Integer whence) -> untyped
+    def pos: () -> Integer
+  end
+
+  # Returns the number of bytes it accepted.
+  interface _Output
+    def write: (String data) -> Integer
+  end
+
+  type source = path | Bytes | _Seekable
+  type sink = path | _Output
+  type kind = :file | :directory
+  type codec = :store | :zstd
+  type pairing = :embedded | :matched | :unchecked
+
+  def self.open: (source archive, ?index: source?, ?max_root_bytes: Integer?, ?max_output_bytes: Integer?, ?max_directory_bytes: Integer?) -> Reader
+               | [T] (source archive, ?index: source?, ?max_root_bytes: Integer?, ?max_output_bytes: Integer?, ?max_directory_bytes: Integer?) { (Reader) -> T } -> T
+  def self.open_index: (source index, ?max_root_bytes: Integer?, ?max_output_bytes: Integer?, ?max_directory_bytes: Integer?) -> Reader
+                     | [T] (source index, ?max_root_bytes: Integer?, ?max_output_bytes: Integer?, ?max_directory_bytes: Integer?) { (Reader) -> T } -> T
+  def self.check_path: (String path) -> nil
+
+  # Contents of an archive or index. A plain String is always a path.
+  class Bytes
+    def self.new: (String data) -> Bytes
+    def size: () -> Integer
+  end
+
+  class ArchiveInfo < Data
+    attr_reader archive_id: String
+    attr_reader archive_size: Integer
+    attr_reader index_size: Integer
+    attr_reader entry_count: Integer
+    attr_reader page_count: Integer
+    def self.new: (*untyped) -> instance
+                | (**untyped) -> instance
+  end
+
+  class WritePosition < Data
+    attr_reader archive_offset: Integer
+    attr_reader entry_count: Integer
+    attr_reader page_count: Integer
+    attr_reader page_bytes: Integer
+    attr_reader descriptor_bytes: Integer
+    def self.new: (*untyped) -> instance
+                | (**untyped) -> instance
+  end
+
+  class Entry
+    def path: () -> String
+    def kind: () -> kind
+    def codec: () -> codec
+    def mode: () -> Integer?
+    def mtime_ns: () -> Integer?
+    def mtime: () -> Time?
+    def data_offset: () -> Integer
+    def stored_size: () -> Integer
+    def original_size: () -> Integer
+    # SHA-256 of the contents.
+    def content_digest: () -> String
+    def file?: () -> bool
+    def directory?: () -> bool
+    def ==: (untyped other) -> bool
+    def eql?: (untyped other) -> bool
+    def hash: () -> Integer
+    def to_h: () -> Hash[Symbol, untyped]
+    def deconstruct_keys: (Array[Symbol]? names) -> Hash[Symbol, untyped]
+    def inspect: () -> String
+  end
+
+  class Reader
+    def initialize: (source? archive, source? index, ?max_root_bytes: Integer?, ?max_output_bytes: Integer?, ?max_directory_bytes: Integer?) -> void
+    def info: () -> ArchiveInfo
+    def pairing: () -> pairing
+    def lookup: (String path) -> Entry
+    def entries: (?String directory, ?batch_size: Integer) -> Enumerator[Entry, untyped]
+               | (?String directory, ?batch_size: Integer) { (Entry) -> void } -> self
+    def entry_batches: (?String directory, ?batch_size: Integer) -> Enumerator[Array[Entry], untyped]
+                     | (?String directory, ?batch_size: Integer) { (Array[Entry]) -> void } -> self
+    def read: (String path) -> String
+    def each_chunk: (String path) -> Enumerator[String, untyped]
+                  | (String path) { (String) -> void } -> self
+    def open: (String path) -> EntryStream
+            | [T] (String path) { (EntryStream) -> T } -> T
+    def read_to: (String path, _Output io) -> Entry
+    def verify: () -> true
+    def verify_index: () -> true
+    def close: () -> nil
+    def closed?: () -> bool
+  end
+
+  # A read-only stream like IO. Its end means that the digest matched.
+  class EntryStream
+    include Enumerable[String]
+
+    attr_reader entry: Entry
+    attr_reader pos: Integer
+    def tell: () -> Integer
+    def initialize: (Entry entry, untyped operation, untyped sources) -> void
+    def read: (?Integer? length, ?String? buffer) -> String?
+    def readpartial: (Integer length, ?String? buffer) -> String
+    def getbyte: () -> Integer?
+    def gets: (?String? | Integer separator, ?Integer? limit, ?chomp: boolish) -> String?
+    def each_line: (*untyped, ?chomp: boolish) -> Enumerator[String, untyped]
+                 | (*untyped, ?chomp: boolish) { (String) -> void } -> self
+    def each: (*untyped, ?chomp: boolish) -> Enumerator[String, untyped]
+            | (*untyped, ?chomp: boolish) { (String) -> void } -> self
+    def eof?: () -> bool
+    def eof: () -> bool
+    def size: () -> Integer
+    def binmode: () -> self
+    def external_encoding: () -> Encoding
+    def close: () -> nil
+    def closed?: () -> bool
+    def inspect: () -> String
+  end
+
+  class Writer
+    attr_reader info: ArchiveInfo?
+    def self.open: (sink archive, ?index: sink?, ?archive_id: String?, ?page_size: Integer?, ?zstd_level: Integer?) -> Writer
+                 | (sink archive, ?index: sink?, ?archive_id: String?, ?page_size: Integer?, ?zstd_level: Integer?) { (Writer) -> void } -> ArchiveInfo?
+    def initialize: (sink archive, ?index: sink?, ?archive_id: String?, ?page_size: Integer?, ?zstd_level: Integer?) -> void
+    def archive_id: () -> String
+    def add_file: (String path, String | _Input data, ?codec: codec, ?mode: Integer?, ?mtime_ns: Integer?) -> Entry
+    def add_directory: (String path, ?mode: Integer?, ?mtime_ns: Integer?) -> Entry
+    def checkpoint: () -> WritePosition
+    def finish: () -> ArchiveInfo
+    def close: () -> nil
+    def closed?: () -> bool
+  end
+
+  class Error < StandardError
+    attr_reader kind: Symbol
+    attr_reader errno: Integer?
+    attr_reader reason: Symbol?
+    def initialize: (?String? message, ?kind: Symbol, ?errno: Integer?, ?reason: Symbol?) -> void
+  end
+
+  class NotFoundError < Error
+  end
+  class UnavailableError < Error
+  end
+  class MalformedError < Error
+  end
+  class IntegrityError < Error
+  end
+  class UnsupportedError < Error
+  end
+  class ResourceLimitError < Error
+  end
+  class CancelledError < Error
+  end
+  class AlreadyExistsError < Error
+  end
+  class SourceChangedError < Error
+  end
+  class AwsError < UnavailableError
+  end
+  class MissingRegionError < AwsError
+  end
+  class CredentialsError < AwsError
+  end
+  class ExpiredSessionError < AwsError
+  end
+  class AccessDeniedError < AwsError
+  end
+  class RestoreRequiredError < AwsError
+  end
+end
