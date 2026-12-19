@@ -5,6 +5,8 @@ mod auth;
 mod jobs;
 pub use jobs::{JobFailure, JobPhase, JobStatus, ResumeReport, UploadJobOptions, UploadJobs};
 mod multipart;
+mod recovery;
+pub use recovery::{RecoveryOptions, RecoveryReport};
 mod source;
 mod transfer;
 
@@ -125,6 +127,28 @@ fn size(value: Option<i64>) -> Result<u64> {
     value
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| unavailable("invalid S3 object length"))
+}
+
+const ARCHIVE_CHECKSUM: &str = "gagarchive-archive-composite-sha256";
+
+fn delete_stage(
+    client: &aws_sdk_s3::Client,
+    stage: &S3Uri,
+    etag: String,
+    version: Option<String>,
+) -> Result<()> {
+    run(async {
+        client
+            .delete_object()
+            .bucket(stage.bucket())
+            .key(stage.key())
+            .if_match(etag)
+            .set_version_id(version)
+            .send()
+            .await
+            .map_err(|e| auth::request_error(e, true))?;
+        Ok(())
+    })
 }
 
 impl S3Client {

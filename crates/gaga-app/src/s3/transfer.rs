@@ -1,4 +1,3 @@
-use super::auth::{run, sdk_error};
 use super::multipart::{self, Multipart, PartReceipt, Published, SpoolUsage};
 use super::{S3Client, S3Uri};
 use crate::local::{io_error, limit, open_input, os_error};
@@ -94,13 +93,13 @@ pub(super) fn uuid(id: [u8; 16]) -> String {
         &s[20..]
     )
 }
-fn workspace(options: &TransferOptions) -> Result<TempDir> {
+pub(super) fn workspace(prefix: &str, base: Option<&Path>) -> Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     builder
-        .prefix(".gaga-upload-")
+        .prefix(prefix)
         .rand_bytes(20)
         .permissions(Permissions::from_mode(0o700));
-    match &options.work_dir {
+    match base {
         Some(path) => builder.tempdir_in(path),
         None => builder.tempdir(),
     }
@@ -152,7 +151,7 @@ impl S3Client {
             ));
         }
         validate_destination(&options.destination, &settings)?;
-        let job = workspace(&settings)?;
+        let job = workspace(".gaga-upload-", settings.work_dir.as_deref())?;
         let prepared = PreparedPack::new(options, job.path(), ctx)?;
         self.prepare(
             options.destination.clone(),
@@ -205,7 +204,7 @@ impl S3Client {
             index_size: info.index_size,
             entries: info.entry_count,
         };
-        let job = workspace(&settings)?;
+        let job = workspace(".gaga-upload-", settings.work_dir.as_deref())?;
         self.prepare(
             dest,
             settings,
@@ -292,13 +291,13 @@ impl TransferPlan {
     fn send_index(
         &self,
         client: &S3Client,
-        object: &S3Uri,
+        archive_checksum: Option<String>,
         file: &mut File,
         length: u64,
         digest: &str,
         token: &CancellationToken,
     ) -> Result<Published> {
-        let metadata = HashMap::from([
+        let mut metadata = HashMap::from([
             ("gagarchive-id".into(), self.archive_id.clone()),
             ("gagarchive-index-sha256".into(), digest.to_owned()),
             (
@@ -306,6 +305,12 @@ impl TransferPlan {
                 BASE64_STANDARD.encode(self.index.key()),
             ),
         ]);
+        let object = if let Some(checksum) = archive_checksum {
+            metadata.insert(super::ARCHIVE_CHECKSUM.into(), checksum);
+            &self.stage
+        } else {
+            &self.index
+        };
         let mut parts = Multipart::begin(
             &client.s3,
             object,
@@ -322,19 +327,7 @@ impl TransferPlan {
         parts.complete(length)
     }
     fn remove_stage(&self, client: &S3Client, stage: Published) -> Result<()> {
-        run(async {
-            client
-                .s3
-                .delete_object()
-                .bucket(self.stage.bucket())
-                .key(self.stage.key())
-                .if_match(stage.etag)
-                .set_version_id(stage.version)
-                .send()
-                .await
-                .map_err(sdk_error)?;
-            Ok(())
-        })
+        super::delete_stage(&client.s3, &self.stage, stage.etag, stage.version)
     }
 }
 
@@ -521,7 +514,7 @@ impl Transfer {
         job.disable_cleanup(true);
         let stage = plan.send_index(
             &client,
-            &plan.stage,
+            Some(parts.checksum()),
             &mut index,
             archive.index_size,
             &digest,
@@ -547,7 +540,7 @@ impl Transfer {
         };
         plan.send_index(
             &client,
-            &plan.index,
+            None,
             &mut index,
             archive.index_size,
             &digest,

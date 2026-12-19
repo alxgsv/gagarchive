@@ -140,7 +140,7 @@ impl Job {
         stats: &mut ResumeReport,
     ) -> Result<(ArchiveInfo, String)> {
         let (stream, saved) = self.pack_state()?;
-        let upload = self.prepare_parts(client, &self.archive, token, ctx, stats)?;
+        let upload = self.prepare_parts(client, &self.archive, token, ctx, stats, None)?;
         let end = saved.progress.output_bytes;
         let (file, part_hash) = self.restore_tail(end, saved.tail, token)?;
         ctx.report(saved.progress)?;

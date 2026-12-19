@@ -128,10 +128,14 @@ fn get(
     Ok((output, length))
 }
 
+pub(super) fn body(output: GetObjectOutput) -> Body {
+    Box::new(S3Body(Box::new(output.body.into_async_read())))
+}
+
 impl Transport for Pinned {
     fn fetch(&self, range: Range<u64>) -> Result<Body> {
         let (output, _) = get(&self.client, &self.object, Some((self, range)))?;
-        Ok(Box::new(S3Body(Box::new(output.body.into_async_read()))))
+        Ok(body(output))
     }
 }
 

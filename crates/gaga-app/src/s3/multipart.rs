@@ -308,17 +308,29 @@ impl<'a> Multipart<'a> {
         self.failure.take().map_or(result, Err)
     }
 
+    /// Composite SHA-256 over all flushed, acknowledged parts in order.
+    pub fn checksum(&self) -> String {
+        let mut composite = Sha256::new();
+        for part in &self.receipts {
+            composite.update(part.sha256);
+        }
+        format!(
+            "{}-{}",
+            BASE64_STANDARD.encode(composite.finalize()),
+            self.receipts.len()
+        )
+    }
+
     pub fn complete(mut self, length: u64) -> Result<Published> {
         self.flush_part()?;
         if self.offset != length || self.receipts.is_empty() {
             return Err(Error::new(ErrorKind::Integrity, "check S3 upload length"));
         }
-        let mut composite = Sha256::new();
+        let checksum = self.checksum();
         let parts = self
             .receipts
             .iter()
             .map(|r| {
-                composite.update(r.sha256);
                 CompletedPart::builder()
                     .part_number(r.number)
                     .e_tag(&r.etag)
@@ -326,11 +338,6 @@ impl<'a> Multipart<'a> {
                     .build()
             })
             .collect();
-        let checksum = format!(
-            "{}-{}",
-            BASE64_STANDARD.encode(composite.finalize()),
-            self.receipts.len()
-        );
         // Retrying a conditional completion after losing its response can
         // turn our own successful publication into a misleading conflict.
         let config = aws_sdk_s3::config::Builder::new()

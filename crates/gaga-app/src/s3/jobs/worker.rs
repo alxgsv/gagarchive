@@ -202,18 +202,7 @@ impl Job {
 
     fn clear_stage(&self, client: &Client) -> Result<()> {
         if let Some(obj) = self.published(client, &self.stage)? {
-            run(async {
-                client
-                    .delete_object()
-                    .bucket(self.stage.bucket())
-                    .key(self.stage.key())
-                    .if_match(obj.etag)
-                    .set_version_id(obj.version)
-                    .send()
-                    .await
-                    .map_err(sdk_error)?;
-                Ok(())
-            })?;
+            crate::s3::delete_stage(client, &self.stage, obj.etag, obj.version)?;
         }
         Ok(())
     }
@@ -389,17 +378,9 @@ impl Job {
         token: &'a CancellationToken,
         ctx: &mut OperationContext<'_>,
         stats: &mut ResumeReport,
+        stage_checksum: Option<String>,
     ) -> Result<Multipart<'a>> {
         self.check(token)?;
-        let mut upload = Multipart::new(
-            client,
-            key,
-            token,
-            &self.dir,
-            self.part_bytes,
-            StorageClass::from(self.storage(key).as_str()),
-            self.metadata(key),
-        );
         let saved: Option<String> = self
             .db
             .query_row(
@@ -409,6 +390,22 @@ impl Job {
             )
             .optional()
             .map_err(sql)?;
+        let mut metadata = self.metadata(key);
+        // An existing MPU may have been initiated before this field was added.
+        if saved.is_none()
+            && let Some(checksum) = stage_checksum
+        {
+            metadata.insert(crate::s3::ARCHIVE_CHECKSUM.into(), checksum);
+        }
+        let mut upload = Multipart::new(
+            client,
+            key,
+            token,
+            &self.dir,
+            self.part_bytes,
+            StorageClass::from(self.storage(key).as_str()),
+            metadata,
+        );
         let mut remote = if let Some(id) = saved {
             let parts = run(list_parts(client, key, &id, token))?;
             upload.attach(id);
@@ -518,10 +515,15 @@ impl Job {
     fn publish_index(
         &self,
         client: &Client,
-        key: &S3Uri,
+        stage_checksum: Option<String>,
         ctx: &mut OperationContext<'_>,
         stats: &mut ResumeReport,
     ) -> Result<()> {
+        let key = if stage_checksum.is_some() {
+            &self.stage
+        } else {
+            &self.index
+        };
         if self.published(client, key)?.is_some() {
             return Ok(());
         }
@@ -530,7 +532,7 @@ impl Job {
         if index_digest(&mut index, &token, None)? != self.digest {
             return Err(integrity());
         }
-        self.prepare_parts(client, key, &token, ctx, stats)?
+        self.prepare_parts(client, key, &token, ctx, stats, stage_checksum)?
             .complete(self.index_size)?;
         Ok(())
     }
@@ -567,7 +569,7 @@ impl Job {
             // Reconcile the sealed manifest, including a possible final
             // short part. Never count bytes sent in this invocation as reused.
             let reused = stats.reused_bytes;
-            let archive = self.prepare_parts(s3, &self.archive, &token, ctx, &mut stats)?;
+            let archive = self.prepare_parts(s3, &self.archive, &token, ctx, &mut stats, None)?;
             if streamed {
                 stats.reused_bytes = reused;
             }
@@ -576,7 +578,7 @@ impl Job {
             if phase != JobPhase::Completing {
                 self.advance(JobPhase::Staging)?;
             }
-            self.publish_index(s3, &self.stage, ctx, &mut stats)?;
+            self.publish_index(s3, Some(archive.checksum()), ctx, &mut stats)?;
             self.check(&token)?;
             self.advance(JobPhase::Completing)?;
             if let Err(e) = archive.complete(self.size) {
@@ -598,7 +600,7 @@ impl Job {
         if phase != JobPhase::Cleanup {
             self.advance(JobPhase::Publishing)?;
         }
-        self.publish_index(s3, &self.index, ctx, &mut stats)?;
+        self.publish_index(s3, None, ctx, &mut stats)?;
         self.advance(JobPhase::Cleanup)?;
         self.clear_stage(s3)?;
         self.finish(JobPhase::Completed)?;

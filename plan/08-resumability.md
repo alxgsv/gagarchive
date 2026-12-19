@@ -64,9 +64,24 @@ The [direct worker](../crates/gaga-app/src/s3/jobs/worker/direct.rs) and
   with a different test signing key and verify the published pair in
   [the CLI tests](../crates/gaga-cli/tests/upload.rs).
 
+## Fourth increment — index recovery without a local journal
+
+The [recovery API](../crates/gaga-app/src/s3/recovery.rs) and
+[CLI](../README.md#recover-an-index-without-a-local-journal) repair a
+missing sibling after archive completion from a trusted staging URI.
+
+- [x] Pin the staging object, validate the detached index and match archive
+  metadata without reading or restoring the archive. New stages include
+  the archive composite checksum. Older stages use the available checks.
+- [x] Publish only a missing sibling and verify any existing sibling before
+  removing the stage. Preserve the stage on conflicts and verification
+  failures. Retry safely after an uncertain publication response.
+- [x] Test lost local state, changed archives, mismatched job metadata,
+  corrupted indexes, multipart indexes, retries and versioned staging
+  objects using the loopback endpoint and a fresh CLI process.
+
 ## Remaining integration work
 
-- [ ] Recover a missing final index from the staging key alone.
 - [ ] Exercise real filesystem exhaustion and an expired session or a
   rotating machine role. Current tests inject a journal failure and
   switch test credentials between processes on loopback.
@@ -116,7 +131,7 @@ The [direct worker](../crates/gaga-app/src/s3/jobs/worker/direct.rs) and
   needed to rebuild hashing and compression state. For Zstandard, replay
   from the file boundary with the recorded encoder and verify emitted bytes
   against prior checksums. Stop on divergence. Never join two revisions.
-- [ ] Persist distinct phases for writing, staging the index, completing the
+- [x] Persist distinct phases for writing, staging the index, completing the
   archive, publishing the index, and cleanup. On an ambiguous completion
   response check object identity, size, and available checksums before
   retrying. Recover a missing final index from staging, including after loss

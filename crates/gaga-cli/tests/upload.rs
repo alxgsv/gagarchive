@@ -334,3 +334,77 @@ fn direct_pack_of_current_directory_rejects_a_symlink_swap_on_resume() {
         );
     }
 }
+
+#[test]
+fn recover_index_from_a_legacy_versioned_stage_on_a_new_host() {
+    let server = Server::start();
+    let host = tempfile::tempdir().unwrap();
+    let run = |root: &std::path::Path, args: &[&str], code: i32| {
+        let result = Command::new(env!("CARGO_BIN_EXE_gaga"))
+            .env_clear()
+            .current_dir(root)
+            .env("TMPDIR", root)
+            .env("HOME", root)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_ACCESS_KEY_ID", "TEST")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture")
+            .env("AWS_MAX_ATTEMPTS", "1")
+            .env("AWS_ENDPOINT_URL", server.url())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    std::fs::write(host.path().join("file"), b"content").unwrap();
+    server.state.lock().unwrap().conflict = Some("archive.2026.ggi".into());
+    run(
+        host.path(),
+        &["pack", "file", "-o", "s3://photos/archive.2026.gga"],
+        7,
+    );
+    drop(host);
+    let uri = {
+        let mut state = server.state.lock().unwrap();
+        state.conflict = None;
+        let (key, obj) = state
+            .objects
+            .iter_mut()
+            .find(|(key, _)| key.ends_with("index.stage"))
+            .unwrap();
+        // Simulate a stage written before the archive composite was recorded.
+        obj.headers = obj
+            .headers
+            .lines()
+            .filter(|line| !line.starts_with("x-amz-meta-gagarchive-archive-composite-sha256:"))
+            .map(|line| format!("{line}\r\n"))
+            .collect();
+        obj.headers.push_str("x-amz-version-id: pinned\r\n");
+        format!("s3://photos/{key}")
+    };
+    let next = tempfile::tempdir().unwrap();
+    run(
+        next.path(),
+        &["recover-index", &uri, "--max-entries", "0"],
+        6,
+    );
+    let output = run(next.path(), &["recover-index", &uri, "--work-dir", "."], 0);
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["archive"], "s3://photos/archive.2026.gga");
+    assert_eq!(report["index"], "s3://photos/archive.2026.ggi");
+    assert_eq!(report["already_published"], false);
+    assert_eq!(next.path().read_dir().unwrap().count(), 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects.len(), 2);
+    assert!(
+        state.objects["archive.2026.gga"]
+            .data
+            .ends_with(&state.objects["archive.2026.ggi"].data)
+    );
+}

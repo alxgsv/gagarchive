@@ -135,6 +135,15 @@ fn late_index_conflict_retains_stage_and_pending_job() -> Result<()> {
 
 #[test]
 fn large_sidecar_uses_multiple_parts_for_both_copies() -> Result<()> {
+    large_sidecar(false)
+}
+
+#[test]
+fn recovery_handles_a_multipart_index_after_one_shot_upload() -> Result<()> {
+    large_sidecar(true)
+}
+
+fn large_sidecar(interrupt: bool) -> Result<()> {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start();
     let path = root.path().join("large.gga");
@@ -161,7 +170,23 @@ fn large_sidecar_uses_multiple_parts_for_both_copies() -> Result<()> {
         &ctx,
     )?;
     let key = transfer.plan().stage.key().to_owned();
-    transfer.execute(&mut ctx)?;
+    if interrupt {
+        server.state.lock().unwrap().lose_response = Some("large.gga".into());
+        assert!(transfer.execute(&mut ctx).is_err());
+        drop(root);
+        let stage = format!("s3://photos/{key}").parse()?;
+        let report = client(&server).recover_index(
+            &stage,
+            RecoveryOptions {
+                part_bytes: Some(5 << 20),
+                ..Default::default()
+            },
+            &mut ctx,
+        )?;
+        assert_eq!(report.index_size, info.index_size);
+    } else {
+        transfer.execute(&mut ctx)?;
+    }
     let state = server.state.lock().unwrap();
     for name in [&key, "large.ggi"] {
         assert_eq!(
@@ -1068,4 +1093,375 @@ fn legacy_direct_job_normalizes_trailing_dot_before_reopening_source() -> Result
     assert_eq!(err.kind(), ErrorKind::SourceChanged);
     assert!(server.state.lock().unwrap().accepted.is_empty());
     jobs.cancel(&id, &client)
+}
+
+// Return only the staging address. The original job store and input have
+// both been removed before any recovery attempt.
+fn orphan_stage(server: &Server) -> Result<S3Uri> {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("src"), b"from the original host").unwrap();
+    let (jobs, id) = direct_job(&root, server, Compression::Store)?;
+    server.state.lock().unwrap().conflict = Some("direct.ggi".into());
+    let err = jobs
+        .resume(
+            &id,
+            &client(server),
+            &mut OperationContext::new(&mut |_| {}),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    let mut state = server.state.lock().unwrap();
+    state.conflict = None;
+    state.events.clear();
+    let key = state
+        .objects
+        .keys()
+        .find(|s| s.ends_with("/index.stage"))
+        .unwrap();
+    assert!(
+        state.objects[key]
+            .headers
+            .contains("gagarchive-archive-composite-sha256")
+    );
+    format!("s3://photos/{key}").parse()
+}
+
+fn recover(server: &Server, stage: &S3Uri) -> Result<RecoveryReport> {
+    client(server).recover_index(
+        stage,
+        Default::default(),
+        &mut OperationContext::new(&mut |_| {}),
+    )
+}
+
+#[test]
+fn recovery_without_journal_publishes_only_the_detached_index() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let report = recover(&server, &stage)?;
+    assert_eq!(report.archive.key(), "direct.gga");
+    assert_eq!(report.index.key(), "direct.ggi");
+    assert!(!report.already_published);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects.len(), 2);
+    assert!(!state.objects.contains_key(stage.key()));
+    assert!(
+        state
+            .events
+            .iter()
+            .filter(|e| e.ends_with("direct.gga"))
+            .all(|e| e == "HEAD direct.gga")
+    );
+    assert!(state.events.contains(&format!("GET {}", stage.key())));
+    let a = &state.objects["direct.gga"];
+    assert!(a.headers.contains("DEEP_ARCHIVE"));
+    let i = &state.objects["direct.ggi"];
+    assert!(i.headers.contains("STANDARD"));
+    assert_eq!(report.index_size, i.data.len() as u64);
+    Reader::open_pair(&a.data[..], &i.data[..], Default::default())?.verify()
+}
+
+#[test]
+fn recovery_retries_uncertain_publication_and_cleanup_without_replacing_index() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    server.state.lock().unwrap().lose_response = Some("direct.ggi".into());
+    assert!(recover(&server, &stage).is_err());
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(state.objects.contains_key(stage.key()));
+        state.objects.get_mut("direct.ggi").unwrap().data[0] ^= 1;
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::AlreadyExists));
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(state.objects.contains_key(stage.key()));
+        state.objects.get_mut("direct.ggi").unwrap().data[0] ^= 1;
+        state.deny_cleanup = true;
+    }
+    assert!(recover(&server, &stage).is_err());
+    server.state.lock().unwrap().deny_cleanup = false;
+    assert!(recover(&server, &stage)?.already_published);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|s| s.as_str() == "PUT direct.ggi")
+            .count(),
+        1
+    );
+    assert!(!state.objects.contains_key(stage.key()));
+    Ok(())
+}
+
+#[test]
+fn recovery_preserves_stage_on_invalid_data_metadata_or_missing_archive() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let mut cold = server
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .remove("direct.gga")
+        .unwrap();
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::NotFound));
+    let original = cold.headers.clone();
+    cold.headers = cold
+        .headers
+        .replace("x-amz-checksum-sha256: ", "x-amz-checksum-sha256: changed");
+    server
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert("direct.gga".into(), cold);
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    for key in ["gagarchive-job", "gagarchive-id"] {
+        let altered = original.replace(&format!("{key}: "), &format!("{key}: incorrect"));
+        server
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .get_mut("direct.gga")
+            .unwrap()
+            .headers = altered;
+        assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        state.objects.get_mut("direct.gga").unwrap().headers = original;
+        let obj = state.objects.get_mut(stage.key()).unwrap();
+        obj.data[0] ^= 1;
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    // Even a matching metadata digest cannot make a malformed index valid.
+    {
+        let mut state = server.state.lock().unwrap();
+        let obj = state.objects.get_mut(stage.key()).unwrap();
+        let incorrect = hex::encode(Sha256::digest(&obj.data));
+        obj.data[0] ^= 1;
+        let correct = hex::encode(Sha256::digest(&obj.data));
+        obj.data[0] ^= 1;
+        obj.headers = obj.headers.replace(&correct, &incorrect);
+    }
+    assert!(recover(&server, &stage).is_err());
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key(stage.key()));
+    assert!(!state.objects.contains_key("direct.ggi"));
+    assert!(
+        !state
+            .events
+            .iter()
+            .any(|e| e.starts_with("POST ") || e.starts_with("DELETE "))
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_stops_on_limits_cancellation_or_concurrent_destination() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let mut options = RecoveryOptions::default();
+    options.limits.read.max_output_bytes = 1;
+    let client = client(&server);
+    assert!(
+        matches!(client.recover_index(&stage,options,&mut OperationContext::new(&mut |_|{})),Err(e) if e.kind()==ErrorKind::ResourceLimit)
+    );
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|s| s.starts_with("GET "))
+    );
+    let token = CancellationToken::default();
+    assert!(
+        matches!(client.recover_index(&stage,Default::default(),&mut OperationContext{cancellation:token.clone(),on_progress:&mut |_|token.cancel()}),Err(e) if e.kind()==ErrorKind::Cancelled)
+    );
+    server.state.lock().unwrap().conflict = Some("direct.ggi".into());
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::AlreadyExists));
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key(stage.key()));
+    assert!(!state.objects.contains_key("direct.ggi"));
+    Ok(())
+}
+
+#[test]
+fn recovery_rechecks_the_cold_archive_before_completion() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let result = client(&server).recover_index(
+        &stage,
+        Default::default(),
+        &mut OperationContext::new(&mut |_| {
+            let mut state = server.state.lock().unwrap();
+            let archive = state.objects.get_mut("direct.gga").unwrap();
+            archive.headers = archive
+                .headers
+                .replace("ETag: \"done\"", "ETag: \"replaced\"");
+        }),
+    );
+    assert!(matches!(result,Err(e) if e.kind()==ErrorKind::SourceChanged));
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key(stage.key()));
+    assert!(!state.objects.contains_key("direct.ggi"));
+    assert!(state.events.iter().any(|e| e == "DELETE direct.ggi"));
+    Ok(())
+}
+
+#[test]
+fn recovery_conditional_delete_reports_source_changed() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(stage.key())
+        .unwrap()
+        .headers
+        .push_str("x-amz-version-id: pinned\r\n");
+    for error in [(412, "PreconditionFailed"), (404, "NoSuchVersion")] {
+        server.state.lock().unwrap().delete_error = Some(error);
+        assert!(matches!(recover(&server,&stage), Err(e) if e.kind()==ErrorKind::SourceChanged));
+        let state = server.state.lock().unwrap();
+        assert!(state.objects.contains_key(stage.key()));
+        assert!(state.objects.contains_key("direct.ggi"));
+    }
+    assert!(recover(&server, &stage)?.already_published);
+    Ok(())
+}
+
+#[test]
+fn recovery_workspace_is_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let mut mode = None;
+    client(&server).recover_index(
+        &stage,
+        RecoveryOptions {
+            work_dir: Some(tmp.path().into()),
+            ..Default::default()
+        },
+        &mut OperationContext::new(&mut |_| {
+            let entry = tmp.path().read_dir().unwrap().next().unwrap().unwrap();
+            mode = Some(entry.metadata().unwrap().permissions().mode() & 0o777);
+        }),
+    )?;
+    assert_eq!(mode, Some(0o700));
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn recovery_rejects_invalid_decoded_keys_as_corrupt_metadata() -> Result<()> {
+    use base64::prelude::*;
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let headers = server.state.lock().unwrap().objects[stage.key()]
+        .headers
+        .clone();
+    for bad in [
+        "bad\0name.ggi".to_owned(),
+        format!("{}.ggi", "a".repeat(1021)),
+    ] {
+        let altered = headers.replace(
+            &BASE64_STANDARD.encode("direct.ggi"),
+            &BASE64_STANDARD.encode(bad),
+        );
+        server
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .get_mut(stage.key())
+            .unwrap()
+            .headers = altered;
+        assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    }
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .all(|e| e == &format!("HEAD {}", stage.key()))
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_rejects_uppercase_digest_before_downloading() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    {
+        let mut state = server.state.lock().unwrap();
+        let obj = state.objects.get_mut(stage.key()).unwrap();
+        let digest = hex::encode(Sha256::digest(&obj.data));
+        obj.headers = obj.headers.replace(&digest, &"A".repeat(64));
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    assert_eq!(
+        server.state.lock().unwrap().events,
+        [format!("HEAD {}", stage.key())]
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_checks_encoding_before_fetch_and_detects_a_later_change() -> Result<()> {
+    let server = Server::start();
+    let stage = orphan_stage(&server)?;
+    let encoding = "Content-Encoding: gzip\r\n";
+    {
+        let mut state = server.state.lock().unwrap();
+        state
+            .objects
+            .get_mut(stage.key())
+            .unwrap()
+            .headers
+            .push_str(encoding);
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::Integrity));
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(!state.events.iter().any(|e| e.starts_with("GET ")));
+        let obj = state.objects.get_mut(stage.key()).unwrap();
+        obj.headers = obj.headers.replace(encoding, "");
+        state.encoded_get = true;
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::SourceChanged));
+    {
+        let mut state = server.state.lock().unwrap();
+        state.encoded_get = false;
+        let obj = state.objects.get_mut(stage.key()).unwrap();
+        obj.headers.push_str("Content-Encoding: Identity\r\n");
+        state.deny_cleanup = true;
+    }
+    assert!(recover(&server, &stage).is_err());
+    {
+        let mut state = server.state.lock().unwrap();
+        state.deny_cleanup = false;
+        state.events.clear();
+        state
+            .objects
+            .get_mut("direct.ggi")
+            .unwrap()
+            .headers
+            .push_str(encoding);
+    }
+    assert!(matches!(recover(&server,&stage),Err(e) if e.kind()==ErrorKind::AlreadyExists));
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key(stage.key()));
+    assert!(!state.events.iter().any(|e| e.starts_with("GET ")));
+    Ok(())
 }

@@ -21,7 +21,7 @@ struct Cli {
     /// Report cumulative counters on stderr.
     #[arg(long, global = true)]
     progress: bool,
-    /// Limit input bytes for packing or decoded bytes for extraction and verification.
+    /// Limit packing input, decoded output or the staged index size for recovery.
     #[arg(long, global = true)]
     max_bytes: Option<u64>,
     /// Limit the number of entries in the entire archive.
@@ -198,6 +198,15 @@ enum Command {
         /// Show only keys ending in .ggi.
         #[arg(long)]
         indexes_only: bool,
+    },
+    /// Recover a missing .ggi from a trusted S3 staging object, then remove that stage.
+    #[cfg(feature = "s3")]
+    RecoverIndex {
+        /// Full S3 URI of the staging object under .gaga/jobs/.
+        stage: String,
+        /// Existing directory for the temporary index and one S3 part.
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
     },
     /// List persistent jobs without contacting AWS.
     Jobs,
@@ -520,6 +529,36 @@ fn run(cli: Cli) -> Result<()> {
                 progress.completed_entries += 1;
                 ctx.report(progress)
             })
+        }
+        #[cfg(feature = "s3")]
+        Command::RecoverIndex { stage, work_dir } => {
+            let stage = gaga_app::s3::S3Uri::parse_object(&stage)?;
+            let result = cli.aws.client()?.recover_index(
+                &stage,
+                gaga_app::s3::RecoveryOptions {
+                    work_dir,
+                    limits,
+                    ..Default::default()
+                },
+                &mut ctx,
+            )?;
+            let index = format!("s3://{}/{}", result.index.bucket(), result.index.key());
+            let archive = format!("s3://{}/{}", result.archive.bucket(), result.archive.key());
+            emit(
+                &mut out,
+                cli.json,
+                json!({"archive":archive,"index":index,"archive_id":result.archive_id,
+                   "index_size":result.index_size,"already_published":result.already_published}),
+                format_args!(
+                    "{} {} and removed the staging object",
+                    if result.already_published {
+                        "Verified"
+                    } else {
+                        "Recovered"
+                    },
+                    safe_text(&index)
+                ),
+            )
         }
         Command::Jobs => {
             let root = job_root(cli.jobs_dir)?;

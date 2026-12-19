@@ -207,13 +207,14 @@ Use `--json` for JSON Lines on stdout and `--progress` for counters on
 stderr. Check the exit status even after receiving listing rows.
 `--max-entries` limits the entire archive. `--max-bytes` limits uncompressed
 input for packing or decoded bytes for verification and extraction.
+For `recover-index`, it caps the staged index size.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Success |
 | 1 | I/O failure or unavailable input |
 | 2 | Invalid arguments |
-| 3 | Archive path absent |
+| 3 | Archive path or required recovery object absent |
 | 4 | Invalid format or integrity failure |
 | 5 | Unsupported feature or input |
 | 6 | Resource limit |
@@ -452,7 +453,9 @@ public ACL. Bucket policies still apply.
 1. The uploader saves the index locally and stages a Standard copy at
    `.gaga/jobs/<job-uuid>/index.stage`. Its metadata records the archive UUID,
    the whole-index SHA-256 and the final UTF-8 index key in standard Base64
-   under `x-amz-meta-gagarchive-index-key-b64`.
+   under `x-amz-meta-gagarchive-index-key-b64`. New staging objects also
+   record the archive's multipart SHA-256 checksum and part count under
+   `x-amz-meta-gagarchive-archive-composite-sha256`.
 2. It completes the archive, checks its metadata, length and composite
    checksum, then publishes and checks the sibling index. Each publication
    uses [If-None-Match](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
@@ -463,8 +466,9 @@ public ACL. Bucket policies still apply.
 3. On success the uploader removes the staging copy and temporary data.
    For a one-shot transfer with uncertain publication, inspect the reported
    job directory and staging key. Keep the local `pending` file and
-   `index.stage`. Check the archive identity before attempting manual
-   recovery. A crash can leave incomplete multipart uploads in the bucket.
+   `index.stage`. If the archive was published, follow the
+   [index recovery procedure](#recover-an-index-without-a-local-journal).
+   A crash can leave incomplete multipart uploads in the bucket.
 
 ### Resume direct packing to S3
 
@@ -507,7 +511,8 @@ the [publication permissions](#publication-and-failure-handling) above.
 - If a previously confirmed part has disappeared or changed, the direct
   job stops. Cancel the idle job before archive completion and start a new
   one from the original data. Preserve the local journal through final
-  index publication. Recovery from the remote stage alone is pending.
+  index publication. If the journal is lost after the archive has been
+  published, [recover the index from S3](#recover-an-index-without-a-local-journal).
 
 For Rust, call [`UploadJobs::create_pack`](crates/gaga-app/src/s3/jobs.rs)
 with `PackOptions::s3`, transfer settings and profile or region hints.
@@ -556,8 +561,45 @@ no data. Keep the journal private, as it contains local paths and S3 keys.
 The [Rust job API](crates/gaga-app/src/s3/jobs.rs) exposes
 `UploadJobs::create_upload`, `list`, `status`, `pause`, `resume` and `cancel`.
 Supply an S3 client on each run and use `OperationContext` for progress.
-The [step 08 plan](plan/08-resumability.md) tracks remaining work, including
-recovery after loss of the local journal.
+The [step 08 plan](plan/08-resumability.md) tracks remaining work.
+
+### Recover an index without a local journal
+
+Use `gaga resume <job-id>` when you still have the job. If the journal
+was lost or a one-shot transfer failed **after publishing the archive**,
+you can recover the sibling index on another machine. Find the staging
+object in the same bucket, then pass its full URI to `recover-index`.
+
+```sh
+gaga objects s3://my-archive/.gaga/jobs/
+gaga recover-index s3://my-archive/.gaga/jobs/1bd69433-3701-4a8a-bc4a-c9da5a3adf73/index.stage
+```
+
+Choose a trusted stage and stop any worker still publishing the pair.
+The command reads the destination from the stage metadata. It downloads
+the index and checks its SHA-256, structure, UUID and declared archive
+size. It uses only metadata requests on the `.gga`, so a Deep Archive
+object can stay offline. It compares job IDs and the archive's composite
+checksum when recorded. Older stages can lack that checksum. Only a
+later comparison with the embedded index can verify the full pairing.
+
+The command publishes a missing `.ggi` in Standard storage with a
+conditional write. If the sibling already exists, its metadata and
+content must match. After verification the command removes the selected
+staging object, including its specific version when available. If a
+response was lost and the stage still exists, repeat the command. A
+conflict leaves the existing sibling and the stage intact.
+
+Allow reads of the staging object and existing index, metadata reads of
+the archive, multipart writes and aborts on the sibling, and conditional
+deletion of the stage. Use `--work-dir` for temporary space large enough
+for the index and one part. Recovery cannot finish an unpublished archive
+or resume its multipart upload without the original journal.
+
+Rust callers can use [`S3Client::recover_index`](crates/gaga-app/src/s3/recovery.rs)
+with a staging `S3Uri`, `RecoveryOptions` and `OperationContext`.
+`RecoveryReport::already_published` records whether the command found and
+verified a previously published index.
 
 ### Upload from Rust
 

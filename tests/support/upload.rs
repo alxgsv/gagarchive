@@ -29,6 +29,8 @@ pub struct State {
     pub expired: bool,
     pub missing_bucket: bool,
     pub deny_cleanup: bool,
+    pub delete_error: Option<(u16, &'static str)>,
+    pub encoded_get: bool,
     pub deny_index_head: bool,
     pub forget_first: bool,
     pub lose_response: Option<String>,
@@ -193,6 +195,30 @@ impl State {
                 );
                 send(200, "", &xml, xml.len());
             }
+            "GET" => {
+                assert!(
+                    key.ends_with("/index.stage") || key.ends_with(".ggi"),
+                    "unexpected object read: {key}"
+                );
+                let Some(obj) = self.objects.get(key) else {
+                    return send(404, "", "", 0);
+                };
+                assert_eq!(h["if-match"], "\"done\"");
+                if obj.headers.contains("x-amz-version-id: pinned") {
+                    assert!(query.contains("versionId=pinned"));
+                }
+                if self.encoded_get {
+                    send(
+                        200,
+                        &format!("{}Content-Encoding: gzip\r\n", obj.headers),
+                        "",
+                        obj.data.len(),
+                    );
+                } else {
+                    send(200, &obj.headers, "", obj.data.len());
+                }
+                stream.write_all(&obj.data).unwrap();
+            }
             "PUT" => {
                 assert!(query.contains("uploadId=fixture"));
                 let n = query
@@ -289,7 +315,17 @@ impl State {
                         assert_workspace_closed(dir);
                     }
                     assert!(key.ends_with("/index.stage"));
+                    if self.objects[key]
+                        .headers
+                        .contains("x-amz-version-id: pinned")
+                    {
+                        assert!(query.contains("versionId=pinned"));
+                    }
                     assert_eq!(h["if-match"], "\"done\"");
+                    if let Some((status, code)) = self.delete_error.take() {
+                        let xml = format!("<Error><Code>{code}</Code></Error>");
+                        return send(status, "", &xml, xml.len());
+                    }
                     self.objects.remove(key);
                 }
                 send(204, "", "", 0);
