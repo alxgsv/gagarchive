@@ -436,10 +436,10 @@ class InterruptsTest < GagarchiveTest
     start = lambda do
       Array.new(20) { Gagarchive::App.list_entries(path("many.gga"), batch_size: 1).tap(&:next) }.size
     end
-    start.call
-    # Overwrite references that remain on the stack.
-    deep = ->(n) { n.zero? ? GC.start : deep.call(n - 1) }
-    5.times { deep.call(50) }
+    # Ruby keeps whatever an old value on the stack seems to refer to. The stack
+    # of a thread that has ended is gone.
+    assert_equal 20, Thread.new(&start).value
+    5.times { GC.start }
     allowed = self.class.allowed_threads
     sleep 0.05 until self.class.native_threads <= allowed || (tries = (tries || 0) + 1) > 60
     assert_operator self.class.native_threads, :<=, allowed

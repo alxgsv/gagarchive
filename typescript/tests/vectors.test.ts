@@ -15,7 +15,10 @@ const { instantiate } = WebAssembly;
 let memory: WebAssembly.Memory;
 WebAssembly.instantiate = async (module: BufferSource | WebAssembly.Module, imports) => {
   const result = await instantiate(module as BufferSource, imports);
-  memory = result.instance.exports["memory"] as WebAssembly.Memory;
+  // Node.js can load its own HTTP parser meanwhile, from a compiled module.
+  if (!(module instanceof WebAssembly.Module)) {
+    memory = result.instance.exports["memory"] as WebAssembly.Memory;
+  }
   return result as never;
 };
 await browser.initialize(new Uint8Array(readFileSync(wasm)));
