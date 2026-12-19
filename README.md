@@ -1,19 +1,115 @@
-# What is gagarhive
+# Gagarchive
 
-gagarchive creates immutable file archives which can help you to optimize cloud file storage costs.
+Gagarchive is a proposed archive format for storing many files in one
+immutable object. If you know a file's path, you can retrieve it over HTTP
+without downloading the whole archive. Each file is stored as-is or
+compressed independently with Zstandard.
 
-Popular file storages like AWS S3 bills you for both storage you use and requests you make. Imagine you want to store some kind of small log files and you can't logically concatenate them, and you have a lot of them. Moreover, sometimes you want to read some of them without downloading full archive.
+The [version 1 format specification](docs/format-v1.md) is a draft.
+The CLI and libraries are planned.
 
-> Example: 1T of files with average size of 10Kb. This is ~100k of PUT requests to make and ~$500 to pay only for these requests.
+## Testing an implementation
 
-You can gzip them and easily go from $500 to $0, and this is a very good idea unless you want to read some of these files in the future without downloading 1Tb of data. 
+Start with the [binary test vectors](tests/vectors/) and compare your
+reader's output with the [expected results](tests/vectors/manifest.json).
+[Appendix D](docs/format-v1.md#appendix-d-binary-conformance-tests) covers
+valid archives, damaged inputs, and checks for mismatched archive/index pairs.
 
-# How gagarchive helps in this case?
+Run `python3 tests/generate_vectors.py --check` with Python 3.10 or newer
+to check that the fixtures match the generator. Omit `--check` to regenerate
+them. The generator uses only the Python standard library.
 
-Gagarchive archive consists of 2 files: contents and index. Contents file is simply concatenated file bodies. Index file contains filenames of files in archive and their contents offset from the beginning of the contents file.
+## Archive and index
 
-So, in order to read specific file from the archive, gagarchive finds it in the index file, and reads it from contents file by using offset it found. Popular file storages often allow you to issue GET requests with Range header, which helps to avoid downloading 1Tb file to get 10k file.
+| File | Purpose |
+| --- | --- |
+| `photos.gga` | Self-contained archive with file data and an embedded index. |
+| `photos.ggi` | Optional copy of the index for browsing while the archive is offline. |
 
-> Example. 1T of files with average size of 10Kb archived in 100Mb chunks. This is ~10k of PUT requests to make and ~$50 to pay only for these requests. And now if you want to find some file, you need to read only (some) index files for it. 
+One index describes exactly one archive. To keep the pair together, place
+both files in the same directory with the same base name. For example,
+`photos.2024.gga` pairs with `photos.2024.ggi`.
 
-It's up to you where to store (in clouds or locally) and how to logically group index files. Usually it depends on how often you want to read from your archives.
+To search across many archives, an application can build a local catalog
+from their `.ggi` files. The catalog is optional and can be rebuilt from the
+indexes at any time.
+
+## Proposed CLI
+
+The planned command-line tool is called `gaga`. These examples show the
+intended workflow. The commands are not yet implemented.
+
+```sh
+# Create a self-contained archive.
+gaga pack ./photos -o photos.gga
+
+# Copy its embedded index to photos.ggi.
+gaga index photos.gga
+
+# Browse the external index, even with the archive offline.
+gaga ls photos.ggi
+
+# Retrieve one file from the available archive.
+gaga extract photos.gga 2024/birthday.jpg
+```
+
+## Storing archives in Amazon S3
+
+Keep the archive and index under the same prefix so you can find them
+together. Choose a storage class for each object based on how soon you
+need to read it.
+
+| Example object key | Storage class | Purpose |
+| --- | --- | --- |
+| `archives/photos.2024.gga` | S3 Glacier Deep Archive | Long-term storage of the complete archive |
+| `archives/photos.2024.ggi` | S3 Standard | Immediate access to paths, sizes, and file locations |
+
+### Find and restore a file
+
+1. To discover indexes recursively, paginate [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
+   with `Prefix=archives/` and omit `Delimiter`. Filter the returned keys
+   for the `.ggi` suffix in the client.
+2. Search the indexes or a local catalog to find the archive containing
+   the requested path. Keep indexes and catalog backups private if file
+   names or other metadata are sensitive.
+3. For [S3 Glacier Deep Archive](https://docs.aws.amazon.com/AmazonS3/latest/userguide/archival-storage.html),
+   request restoration of the **entire archive object** and wait for the
+   temporary copy. Even a range read of the footer requires restoration.
+4. [Check that the index matches the archive](docs/format-v1.md#63-matching-an-external-index).
+   Then use HTTP range requests to download just the bytes needed to
+   extract and verify the file.
+
+### Optional metadata for offline matching
+
+When uploading the `.gga` object, you can set two fields in its
+[S3 object metadata](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html).
+They let a client check a candidate index against the recorded values via
+[`HeadObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+while the archive is offline.
+
+| Header | Value |
+| --- | --- |
+| `x-amz-meta-gagarchive-id` | Archive UUID in canonical text form |
+| `x-amz-meta-gagarchive-index-sha256` | Lowercase hexadecimal SHA-256 of the entire `.ggi` file, including its magic and footer |
+
+The footer's `root_digest` covers only the index root. Omit the whole-index
+hash if the index exceeds SHA-256's input length limit. Matching metadata
+helps identify a candidate archive. The reader still needs to check the
+archive itself before extraction.
+
+## Why group small files?
+
+Object stores charge for requests as well as storage. Consider the example
+from the [original README](https://github.com/alxgsv/gagarchive/blob/66fbcb0ccadc072fae806f2123fe7f48386eccb1/README.md),
+first committed on December 13, 2017. At an illustrative price of $0.005 per
+1,000 PUT requests, storing 1 TB of data costs the following in initial
+upload requests.
+
+| Layout | PUT requests | Request cost |
+| --- | ---: | ---: |
+| Individual 10 KB files | 100,000,000 | $500.00 |
+| 100 MB archives with embedded indexes | 10,000 | $0.05 |
+| The same archives plus one external index per archive | 20,000 | $0.10 |
+
+This estimate uses decimal units and one PUT per object. It ignores
+compression, index overhead, multipart uploads, storage, and retrieval fees.
