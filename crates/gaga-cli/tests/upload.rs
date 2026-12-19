@@ -408,3 +408,85 @@ fn recover_index_from_a_legacy_versioned_stage_on_a_new_host() {
             .ends_with(&state.objects["archive.2026.ggi"].data)
     );
 }
+
+#[test]
+fn expired_session_resumes_with_rotated_container_role() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let jobs = root.path().join("jobs");
+    let run = |args: &[&str], code: i32| {
+        let result = Command::new(env!("CARGO_BIN_EXE_gaga"))
+            .env_clear()
+            .current_dir(root.path())
+            .env("TMPDIR", root.path())
+            .env("GAGA_JOBS_DIR", &jobs)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("{}/role", server.url()),
+            )
+            .env("AWS_MAX_ATTEMPTS", "1")
+            .env("AWS_ENDPOINT_URL", server.url())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{args:?} {stderr}");
+        assert!(!stderr.contains("fixtureOnly"));
+        if code == 0 {
+            serde_json::from_slice(&result.stdout).unwrap()
+        } else {
+            assert!(stderr.contains("AWS session expired"), "{stderr}");
+            Value::Null
+        }
+    };
+    {
+        let mut state = server.state.lock().unwrap();
+        state.role_key = Some("FIRSTROLE");
+        state.expire_part = Some(1);
+    }
+    let source = root.path().join("note");
+    std::fs::write(&source, "hello").unwrap();
+    run(
+        &[
+            "pack",
+            "note",
+            "-o",
+            "s3://photos/session.gga",
+            "--resumable",
+        ],
+        10,
+    );
+    let job = run(&["jobs"], 0);
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(job["confirmed_bytes"], 0);
+    assert_eq!(job["phase"], "staging");
+    let dir = jobs.join(format!(".gaga-upload-{id}"));
+    let pending = std::fs::read(dir.join("part")).unwrap();
+    let index = std::fs::read(dir.join("index.stage")).unwrap();
+    let journal = std::fs::read(dir.join("job.sqlite")).unwrap();
+    for secret in ["FIRSTROLE", "fixtureOnlyToken", "fixtureOnlySecret"] {
+        assert!(
+            !journal
+                .windows(secret.len())
+                .any(|s| s == secret.as_bytes())
+        );
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(state.accepted.is_empty());
+        assert!(!state.signing_keys.is_empty());
+        assert!(state.signing_keys.iter().all(|s| s == "FIRSTROLE"));
+        state.signing_keys.clear();
+        state.role_key = Some("RENEWED");
+    }
+    std::fs::remove_file(source).unwrap();
+    assert_eq!(run(&["resume", id], 0)["source_bytes_read"], 0);
+    let state = server.state.lock().unwrap();
+    assert!(!state.signing_keys.is_empty());
+    assert!(state.signing_keys.iter().all(|s| s == "RENEWED"));
+    assert_eq!(state.objects["session.gga"].data, pending);
+    assert_eq!(state.objects["session.ggi"].data, index);
+}

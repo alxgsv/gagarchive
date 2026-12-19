@@ -346,9 +346,10 @@ impl PackJobs {
         let job = self.open(id)?;
         let _guard = lock(&job.dir)?;
         let initial = job.phase()?;
+        if !initial.needs_resume()? {
+            return job.report();
+        }
         match initial {
-            JobPhase::Completed => return job.report(),
-            JobPhase::Cancelled => return Err(JobFailure::Cancelled.error()),
             JobPhase::Writing => {
                 ctx.cancellation.check()?;
                 require_free(&job.destination)?;
@@ -378,10 +379,23 @@ impl PackJobs {
     pub fn cancel(&self, id: &str) -> Result<()> {
         let job = self.open(id)?;
         let _guard = lock(&job.dir)?;
-        match job.phase()? {
-            JobPhase::Completed => return Ok(()),
-            JobPhase::Writing | JobPhase::Cancelled => {}
-            JobPhase::Publishing => {
+        let phase = job.phase()?;
+        if matches!(phase, JobPhase::Staging | JobPhase::Completing) {
+            return Err(invalid());
+        }
+        // Older local journals marked cancellation complete before cleanup.
+        if phase == JobPhase::Cancelled
+            && job
+                .dir
+                .join("inventory.sqlite")
+                .try_exists()
+                .map_err(io_error("locate packing inventory"))?
+        {
+            return job.cleanup();
+        }
+        phase.cancel(
+            &job.db,
+            || {
                 job.check_work()?;
                 let staged = job
                     .work
@@ -391,13 +405,10 @@ impl PackJobs {
                 if !staged.is_file() || staged.nlink() != 1 {
                     return Err(JobFailure::Published.error());
                 }
-            }
-            _ => return Err(JobFailure::Published.error()),
-        }
-        job.db
-            .execute("UPDATE job SET phase='cancelled',pause=0", [])
-            .map_err(sql)?;
-        job.cleanup()
+                Ok(())
+            },
+            || job.cleanup(),
+        )
     }
 }
 

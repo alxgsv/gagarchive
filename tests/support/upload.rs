@@ -26,6 +26,9 @@ pub struct State {
     pub lose_part: Option<usize>,
     pub accepted: Vec<(String, usize)>,
     pub signing_keys: Vec<String>,
+    pub role_key: Option<&'static str>,
+    pub expire_part: Option<usize>,
+    pub transient_part_failures: usize,
     pub expired: bool,
     pub missing_bucket: bool,
     pub deny_cleanup: bool,
@@ -69,6 +72,16 @@ impl Server {
                         (name.to_ascii_lowercase(), value.trim().to_owned())
                     })
                     .collect::<HashMap<_, _>>();
+                if path == "/role" {
+                    assert_eq!(method, "GET");
+                    assert!(!headers.contains_key("authorization"));
+                    let key = shared.lock().unwrap().role_key.unwrap();
+                    let json = format!(
+                        r#"{{"AccessKeyId":"{key}","SecretAccessKey":"fixtureOnlySecret","Token":"fixtureOnlyToken","Expiration":"2099-04-01T00:00:00Z"}}"#
+                    );
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+                    continue;
+                }
                 assert!(headers["authorization"].contains("Signature="));
                 if headers.contains_key("expect") {
                     (&stream)
@@ -229,6 +242,16 @@ impl State {
                     .unwrap();
                 let digest = BASE64_STANDARD.encode(Sha256::digest(&body));
                 assert_eq!(h["x-amz-checksum-sha256"], digest);
+                if self.expire_part == Some(n) {
+                    self.expire_part = None;
+                    let xml = "<Error><Code>ExpiredToken</Code></Error>";
+                    return send(403, "", xml, xml.len());
+                }
+                if self.transient_part_failures > 0 {
+                    self.transient_part_failures -= 1;
+                    let xml = "<Error><Code>SlowDown</Code></Error>";
+                    return send(503, "", xml, xml.len());
+                }
                 self.pending.get_mut(key).unwrap().parts.insert(n, body);
                 self.accepted.push((key.into(), n));
                 if let Some((ready, release)) = self.part_barrier.take() {

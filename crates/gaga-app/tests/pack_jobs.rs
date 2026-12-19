@@ -488,3 +488,101 @@ fn listing_ignores_symlinked_job_directories() -> Result<()> {
     assert_eq!(listed[0].id, id);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[path = "../../../tests/support/limited_volume.rs"]
+mod limited_volume;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "mounts a disposable 32 MiB disk image"]
+fn real_disk_full_reopens_local_checkpoint() -> Result<()> {
+    let volume = limited_volume::Volume::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("payload");
+    let data = vec![31; 8 << 20];
+    fs::write(&source, &data).unwrap();
+    let mut options = PackOptions::new(source, volume.path().join("out.gga"));
+    options.compression = Compression::Store;
+    options.create_external_index = true;
+    let jobs = PackJobs::new(root.path().join("jobs"))?;
+    let id = jobs.create_pack(&options, &OperationContext::new(&mut |_| {}))?;
+    let mut reserve = None;
+    let err = jobs
+        .resume(
+            &id,
+            &mut OperationContext::new(&mut |p| {
+                if p.output_bytes >= 4 << 20 && reserve.is_none() {
+                    reserve = Some(volume.reserve_space());
+                }
+            }),
+        )
+        .unwrap_err();
+    limited_volume::assert_disk_full(&err);
+    assert!(!options.destination.exists());
+    assert!(!volume.path().join("out.ggi").exists());
+    let checkpoint = jobs.status(&id)?.durable_bytes;
+    assert!((4 << 20..8 << 20).contains(&checkpoint));
+    reserve.unwrap().close().unwrap();
+    let jobs = PackJobs::new(root.path().join("jobs"))?;
+    let mut first = None;
+    jobs.resume(
+        &id,
+        &mut OperationContext::new(&mut |p| {
+            first.get_or_insert(p.output_bytes);
+        }),
+    )?;
+    assert_eq!(first, Some(checkpoint));
+    let a = fs::read(&options.destination).unwrap();
+    let i = fs::read(volume.path().join("out.ggi")).unwrap();
+    let r = Reader::open_pair(&a[..], &i[..], Default::default())?;
+    r.verify()?;
+    let mut actual = Vec::new();
+    r.read_to("payload", &mut actual)?;
+    assert_eq!(actual, data);
+    Ok(())
+}
+
+#[test]
+fn interrupted_cancel_blocks_resume_until_cleanup_is_retried() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, id) = small_job(tmp.path())?;
+    let work = partial(tmp.path()).parent().unwrap().to_owned();
+    let blocker = work.join("unexpected");
+    fs::write(&blocker, "keep").unwrap();
+    store.pause(&id)?;
+    assert!(store.cancel(&id).is_err());
+    let store = PackJobs::new(tmp.path().join("jobs"))?;
+    store.pause(&id)?;
+    let status = store.status(&id)?;
+    assert_eq!(status.phase, JobPhase::Cancelling);
+    assert!(!status.pause_requested);
+    let err = store
+        .resume(&id, &mut OperationContext::new(&mut |_| {}))
+        .unwrap_err();
+    assert_eq!(JobFailure::from_error(&err), Some(JobFailure::Cancelling));
+    assert!(!tmp.path().join("out.gga").exists());
+    fs::remove_file(blocker).unwrap();
+    store.cancel(&id)?;
+    store.cancel(&id)?;
+    assert!(!work.exists());
+    assert_eq!(store.status(&id)?.phase, JobPhase::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn legacy_cancelled_journal_can_finish_pending_cleanup() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, id) = small_job(tmp.path())?;
+    let dir = tmp.path().join("jobs").join(format!(".gaga-pack-{id}"));
+    let spool = partial(tmp.path());
+    rusqlite::Connection::open(dir.join("job.sqlite"))
+        .unwrap()
+        .execute("UPDATE job SET phase='cancelled'", [])
+        .unwrap();
+    store.cancel(&id)?;
+    assert!(!dir.join("inventory.sqlite").exists());
+    assert!(!spool.exists());
+    assert_eq!(store.status(&id)?.phase, JobPhase::Cancelled);
+    Ok(())
+}

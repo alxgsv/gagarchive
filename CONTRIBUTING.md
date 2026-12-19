@@ -48,6 +48,16 @@ The CLI tests invoke the compiled binary and compare its listing and
 error handling with the public API. The disk exhaustion test uses a
 SQLite page limit to trigger `SQLITE_FULL` without filling the host disk.
 
+On macOS, two opt-in tests exercise real `ENOSPC` during local packing
+and direct packing to loopback S3. Each uses `hdiutil` to create, mount
+and detach a private 32 MiB HFS+ image under `TMPDIR`. The tests check
+the device and available space before filling the image. Use the exact
+filter below to keep the paid AWS test excluded.
+
+```sh
+cargo test --frozen -p gaga-app --features s3 --test pack_jobs --test upload real_disk_full -- --ignored --test-threads=1
+```
+
 ## HTTP workflow tests
 
 The CLI enables HTTP by default. The application library opts in via
@@ -86,6 +96,9 @@ settings. Never print SDK errors, request authorization headers or tokens.
 
 The [multipart endpoint](tests/support/upload.rs) reconstructs uploaded
 objects and validates part checksums, completion order and conditions.
+It can return `SlowDown` and `ExpiredToken`. A loopback container credentials
+endpoint supplies different role credentials to successive CLI processes.
+These tests use the AWS SDK without contacting AWS.
 Run the 2 TiB buffer simulation with
 `cargo test -p gaga-app --features s3 --lib limits_and_two_tib_spool -- --nocapture`.
 

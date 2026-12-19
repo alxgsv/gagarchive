@@ -186,6 +186,34 @@ with `create_pack`, `list`, `status`, `pause`, `resume` and `cancel`.
 `OperationContext` reports cumulative progress. Cancelling its token stops
 the worker and keeps the job available for resume.
 
+### Resumable job states
+
+Local packing, direct S3 packing and uploads share the same
+[job controls](crates/gaga-app/src/job.rs). Run `gaga jobs --json` to see
+the phase, whether a worker is running and whether a pause is pending.
+Only one worker can resume or cancel a job at a time.
+
+| Phase | What you can do |
+| --- | --- |
+| `writing` | Resume from the last checkpoint or cancel an idle job. |
+| `staging` (S3) | Resume the sealed archive and stage its index, or cancel before completion starts. |
+| `completing` (S3) | Resume to check whether S3 accepted the archive. A confirmed conflict on the first attempt can return the job to `staging`. |
+| `publishing` | Resume publication of the archive and index. Local cancellation is still possible if the staged archive has no other hard links. |
+| `cleanup` | Resume to finish cleaning up after publication. |
+| `completed` | Repeating resume or cancel leaves the published files intact. |
+| `cancelling` | Retry cancel to finish cleanup. Resume is blocked. |
+| `cancelled` | Repeating cancel is safe. Start a new job to archive the files. |
+
+A pause request is safe to repeat. The worker checks for it while writing
+locally and through index publication on S3. The next resume clears it.
+A progress callback can stop forwarding events without affecting the job.
+To stop work, use the cancellation token or `pause`. To discard the job,
+wait for the worker to stop and use `cancel`. If cleanup fails, restore
+access to the workspace or bucket and repeat `gaga cancel <job-id>`.
+
+If the disk fills up, free space without deleting job files and run
+`gaga resume <job-id>`. The worker checks the saved data before reusing it.
+
 ### Reading and recovery
 
 - `gaga ls photos.ggi` works with the archive offline. With a `.gga` input,
@@ -543,6 +571,13 @@ to see the current phase and confirmed archive bytes, even when offline.
 Only one worker can resume a given job at a time. Keep the source archive
 unchanged and in place until the transfer completes.
 
+The AWS SDK retries transient part failures with bounded backoff. If
+attempts run out, run `gaga resume <job-id>` when connectivity returns.
+After an expired session (exit code 10), renew the profile or wait for the
+workload role to refresh and resume. The new process obtains credentials
+through the SDK. Automatic retries are disabled for multipart completion
+because a lost response can hide a successful publication.
+
 On resume the client checks [all pages of ListParts](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html).
 Allow `s3:ListMultipartUploadParts` in addition to the permissions above.
 It reuses parts matching the recorded size, checksum and ETag. If the
@@ -561,7 +596,7 @@ no data. Keep the journal private, as it contains local paths and S3 keys.
 The [Rust job API](crates/gaga-app/src/s3/jobs.rs) exposes
 `UploadJobs::create_upload`, `list`, `status`, `pause`, `resume` and `cancel`.
 Supply an S3 client on each run and use `OperationContext` for progress.
-The [step 08 plan](plan/08-resumability.md) tracks remaining work.
+See [job states](#resumable-job-states) and the [step 08 acceptance tests](plan/08-resumability.md#acceptance).
 
 ### Recover an index without a local journal
 

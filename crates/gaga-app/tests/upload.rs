@@ -741,8 +741,29 @@ fn missing_bucket_is_not_a_missing_or_aborted_upload() -> Result<()> {
         JobFailure::from_error(&err),
         Some(JobFailure::MissingUpload)
     );
+    jobs.pause(&id)?;
     assert!(jobs.cancel(&id, &client).is_err());
-    assert_eq!(jobs.status(&id)?.phase, JobPhase::Writing);
+    let jobs = UploadJobs::new(root.path())?;
+    jobs.pause(&id)?;
+    let status = jobs.status(&id)?;
+    assert_eq!(status.phase, JobPhase::Cancelling);
+    assert!(!status.pause_requested);
+    server.state.lock().unwrap().missing_bucket = false;
+    let before = server.state.lock().unwrap().events.len();
+    let err = jobs
+        .resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+        .unwrap_err();
+    assert_eq!(JobFailure::from_error(&err), Some(JobFailure::Cancelling));
+    assert_eq!(server.state.lock().unwrap().events.len(), before);
+    jobs.cancel(&id, &client)?;
+    let after = server.state.lock().unwrap().events.len();
+    assert!(after > before);
+    jobs.cancel(&id, &client)?;
+    jobs.pause(&id)?;
+    let status = jobs.status(&id)?;
+    assert_eq!(status.phase, JobPhase::Cancelled);
+    assert!(!status.pause_requested);
+    assert_eq!(server.state.lock().unwrap().events.len(), after);
     Ok(())
 }
 
@@ -758,6 +779,8 @@ fn interrupted_cleanup_never_regresses_to_publishing() -> Result<()> {
             .is_err()
     );
     assert_eq!(jobs.status(&id)?.phase, JobPhase::Cleanup);
+    jobs.pause(&id)?;
+    assert!(!jobs.status(&id)?.pause_requested);
     server.state.lock().unwrap().deny_index_head = true;
     assert!(
         jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
@@ -1463,5 +1486,153 @@ fn recovery_checks_encoding_before_fetch_and_detects_a_later_change() -> Result<
     let state = server.state.lock().unwrap();
     assert!(state.objects.contains_key(stage.key()));
     assert!(!state.events.iter().any(|e| e.starts_with("GET ")));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[path = "../../../tests/support/limited_volume.rs"]
+mod limited_volume;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "mounts a disposable 32 MiB disk image"]
+fn real_disk_full_resumes_direct_pack_after_confirmed_part() -> Result<()> {
+    let volume = limited_volume::Volume::new();
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("payload");
+    let data = vec![63; 8 << 20];
+    std::fs::write(&source, &data).unwrap();
+    let mut options = PackOptions::s3(&source, "s3://photos/space.gga".parse()?);
+    options.compression = Compression::Store;
+    let store = UploadJobs::new(volume.path().join("jobs"))?;
+    let id = store.create_pack(
+        &client(&server),
+        &options,
+        TransferOptions {
+            part_bytes: Some(5 << 20),
+            ..Default::default()
+        },
+        Default::default(),
+        &OperationContext::new(&mut |_| {}),
+    )?;
+    let mut reserve = None;
+    let err = store
+        .resume(
+            &id,
+            &client(&server),
+            &mut OperationContext::new(&mut |p| {
+                if p.output_bytes == 5 << 20 && reserve.is_none() {
+                    reserve = Some(volume.reserve_space());
+                }
+            }),
+        )
+        .unwrap_err();
+    limited_volume::assert_disk_full(&err);
+    reserve.unwrap().close().unwrap();
+    assert_eq!(store.status(&id)?.confirmed_bytes, 5 << 20);
+    assert!(server.state.lock().unwrap().objects.is_empty());
+    let reopened = UploadJobs::new(volume.path().join("jobs"))?;
+    let stats = reopened.resume(
+        &id,
+        &client(&server),
+        &mut OperationContext::new(&mut |_| {}),
+    )?;
+    assert_eq!(stats.reused_bytes, 5 << 20);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state
+            .accepted
+            .iter()
+            .filter(|(k, _)| k == "space.gga")
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let r = Reader::open_pair(
+        &state.objects["space.gga"].data[..],
+        &state.objects["space.ggi"].data[..],
+        Default::default(),
+    )?;
+    r.verify()?;
+    let mut actual = Vec::new();
+    r.read_to("payload", &mut actual)?;
+    assert_eq!(actual, data);
+    Ok(())
+}
+
+#[test]
+fn expired_session_preserves_receipts_and_pending_part() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (store, id) = resumable(&root, &server, 6 << 20)?;
+    server.state.lock().unwrap().expire_part = Some(2);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    let err = store.resume(&id, &client(&server), &mut ctx).unwrap_err();
+    assert_eq!(AwsError::from_error(&err), Some(AwsError::ExpiredSession));
+    assert_eq!(store.status(&id)?.confirmed_bytes, 5 << 20);
+    let original = std::fs::read(root.path().join("input.gga")).unwrap();
+    std::fs::remove_file(root.path().join("input.gga")).unwrap();
+    let jobs = UploadJobs::new(root.path())?;
+    let stats = jobs.resume(&id, &client(&server), &mut ctx)?;
+    assert_eq!(stats.reused_bytes, 5 << 20);
+    assert_eq!(stats.source_bytes_read, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects["job.gga"].data, original);
+    assert_eq!(
+        state
+            .accepted
+            .iter()
+            .filter(|(key, _)| key == "job.gga")
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_retries_replay_the_pending_part() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (store, id) = resumable(&root, &server, 32)?;
+    let attempts = || {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|s| *s == "PUT job.gga")
+            .count()
+    };
+    server.state.lock().unwrap().transient_part_failures = 2;
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert!(
+        store
+            .resume(&id, &client_with_attempts(&server, 2), &mut ctx)
+            .is_err()
+    );
+    assert_eq!(attempts(), 2);
+    assert_eq!(store.status(&id)?.confirmed_bytes, 0);
+    assert!(server.state.lock().unwrap().accepted.is_empty());
+    let original = std::fs::read(root.path().join("input.gga")).unwrap();
+    std::fs::remove_file(root.path().join("input.gga")).unwrap();
+    server.state.lock().unwrap().transient_part_failures = 1;
+    let stats = store.resume(&id, &client_with_attempts(&server, 2), &mut ctx)?;
+    assert_eq!(stats.source_bytes_read, 0);
+    assert_eq!(attempts(), 4);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects["job.gga"].data, original);
+    assert_eq!(
+        state
+            .accepted
+            .iter()
+            .filter(|(key, _)| key == "job.gga")
+            .count(),
+        1
+    );
     Ok(())
 }

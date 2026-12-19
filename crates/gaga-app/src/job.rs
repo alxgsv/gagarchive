@@ -18,6 +18,7 @@ pub(crate) fn job_root(path: &Path) -> Result<PathBuf> {
 pub enum JobFailure {
     Busy,
     MissingUpload,
+    Cancelling,
     Cancelled,
     InvalidJournal,
     Published,
@@ -40,6 +41,10 @@ impl JobFailure {
                 ErrorKind::Unavailable,
                 "multipart upload no longer exists. Start a new upload",
             ),
+            Self::Cancelling => (
+                ErrorKind::Cancelled,
+                "cancellation unfinished. Retry cancel to finish cleanup",
+            ),
             Self::Cancelled => (ErrorKind::Cancelled, "job was discarded"),
             Self::InvalidJournal => (
                 ErrorKind::Integrity,
@@ -61,9 +66,45 @@ pub enum JobPhase {
     Publishing,
     Cleanup,
     Completed,
+    Cancelling,
     Cancelled,
 }
 impl JobPhase {
+    /// Completed jobs can return their existing result without starting a worker.
+    pub(crate) fn needs_resume(self) -> Result<bool> {
+        match self {
+            Self::Completed => Ok(false),
+            Self::Cancelling => Err(JobFailure::Cancelling.error()),
+            Self::Cancelled => Err(JobFailure::Cancelled.error()),
+            _ => Ok(true),
+        }
+    }
+
+    /// The caller holds the exclusive worker lock. Record cancellation before
+    /// removing any local bytes or aborting any multipart upload. A crash can
+    /// then only retry the idempotent cleanup, never restart publication.
+    pub(crate) fn cancel(
+        self,
+        db: &rusqlite::Connection,
+        check_unpublished: impl FnOnce() -> Result<()>,
+        cleanup: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Completed | Self::Cancelled => return Ok(()),
+            Self::Completing | Self::Cleanup => return Err(JobFailure::Published.error()),
+            Self::Publishing => check_unpublished()?,
+            Self::Writing | Self::Staging | Self::Cancelling => {}
+        }
+        if self != Self::Cancelling {
+            db.execute("UPDATE job SET phase='cancelling',pause=0", [])
+                .map_err(sql)?;
+        }
+        cleanup()?;
+        db.execute("UPDATE job SET phase='cancelled',pause=0", [])
+            .map_err(sql)?;
+        Ok(())
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {
             "writing" => Ok(Self::Writing),
@@ -72,6 +113,7 @@ impl JobPhase {
             "publishing" => Ok(Self::Publishing),
             "cleanup" => Ok(Self::Cleanup),
             "completed" => Ok(Self::Completed),
+            "cancelling" => Ok(Self::Cancelling),
             "cancelled" => Ok(Self::Cancelled),
             _ => Err(JobFailure::InvalidJournal.error()),
         }
@@ -84,6 +126,7 @@ impl JobPhase {
             Self::Publishing => "publishing",
             Self::Cleanup => "cleanup",
             Self::Completed => "completed",
+            Self::Cancelling => "cancelling",
             Self::Cancelled => "cancelled",
         }
     }

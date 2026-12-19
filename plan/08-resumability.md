@@ -80,20 +80,27 @@ missing sibling after archive completion from a trusted staging URI.
   corrupted indexes, multipart indexes, retries and versioned staging
   objects using the loopback endpoint and a fresh CLI process.
 
-## Remaining integration work
+## Fifth increment — job controls and failure recovery
 
-- [ ] Exercise real filesystem exhaustion and an expired session or a
-  rotating machine role. Current tests inject a journal failure and
-  switch test credentials between processes on loopback.
+- [x] Exercise real filesystem exhaustion during local and direct S3
+  packing with [opt-in macOS tests](../CONTRIBUTING.md#local-workflow-tests).
+  Check durable checkpoints and reuse of confirmed parts after freeing space.
+- [x] Exercise expired sessions, a rotating container role and bounded
+  part retries with the AWS SDK and [loopback fixtures](../tests/support/upload.rs).
+  Resume in a fresh CLI process without static credentials or a home directory.
+- [x] Persist cancellation before aborting uploads or removing local files.
+  Retry interrupted cleanup with `cancel` and reject `resume` while cancelling.
+  Keep earlier local journals with incomplete cancellation recoverable.
 
 ## Application API
 
 - [x] Expose job creation, listing, status, progress subscription, pause,
   resume, and cancellation from `gaga-app`. Use durable job IDs so another
   process can reopen a job after the originating client exits.
-- [ ] Define allowed transitions, repeat requests, and terminal outcomes
-  once. Distinguish dropping a listener, pausing work, and discarding a
-  job. Expose a stable error for an operation that cannot be resumed.
+- [x] Define [job states and repeated requests](../README.md#resumable-job-states)
+  for both backends in the [job API](../crates/gaga-app/src/job.rs).
+  Distinguish dropping a listener, pausing work, and discarding a job.
+  Expose a stable error for an operation that cannot be resumed.
   Keep replay logic and journal storage outside `gaga-core`.
 - [x] Have the CLI map Ctrl+C to pause for resumable jobs. Keep explicit
   cancellation separate. Headless callers invoke the same methods directly.
@@ -118,7 +125,7 @@ missing sibling after archive completion from a trusted staging URI.
 
 ## Recover safely
 
-- [ ] Retry transient failures with bounded backoff.
+- [x] Use bounded SDK retries with backoff for transient part failures.
   Reload credentials on resume and confirm the destination identity.
   Reconcile all pages of [ListParts](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html)
   against the journal. Retain matching receipts. If an acknowledgment was
@@ -136,7 +143,7 @@ missing sibling after archive completion from a trusted staging URI.
   response check object identity, size, and available checksums before
   retrying. Recover a missing final index from staging, including after loss
   of the local journal. Check collisions before publishing.
-- [ ] Distinguish cancellation, missing upload IDs, expired credentials, and
+- [x] Distinguish cancellation, missing upload IDs, expired credentials, and
   unavailable inputs. If lifecycle cleanup removed the upload, explain why
   a new upload is required. Explicit cancellation aborts unfinished uploads
   and cleans up owned temporary data. Preserve published objects and the

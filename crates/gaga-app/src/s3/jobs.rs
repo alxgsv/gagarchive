@@ -379,7 +379,7 @@ impl UploadJobs {
         self.open(id)?
             .db
             .execute(
-                "UPDATE job SET pause=1 WHERE phase NOT IN ('completed','cancelled')",
+                "UPDATE job SET pause=1 WHERE phase IN ('writing','staging','completing','publishing')",
                 [],
             )
             .map_err(sql)?;
@@ -414,7 +414,11 @@ impl Job {
     }
     fn advance(&self, phase: JobPhase) -> Result<()> {
         self.db
-            .execute("UPDATE job SET phase=?", [phase.as_str()])
+            .execute(
+                "UPDATE job SET phase=?1,
+                     pause=CASE WHEN ?1 IN ('cleanup','completed') THEN 0 ELSE pause END",
+                [phase.as_str()],
+            )
             .map_err(sql)?;
         Ok(())
     }

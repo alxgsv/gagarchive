@@ -250,14 +250,19 @@ impl Job {
         };
         let digest = sink.sync()?;
         sync_dir(&self.work)?;
-        check_pause(&self.db)?;
-        self.db
+        // Serialize the last pause check with the transition out of writing.
+        let updated = self
+            .db
             .execute(
                 "UPDATE job SET phase='publishing', durable=?1, digest=?2,
-                            archive_size=?1, index_size=?3",
+                            archive_size=?1, index_size=?3 WHERE phase='writing' AND pause=0",
                 params![info.archive_size, digest, info.index_size],
             )
             .map_err(sql)?;
+        if updated != 1 {
+            check_pause(&self.db)?;
+            return Err(invalid());
+        }
         sink.ctx.borrow_mut().report(Progress {
             output_bytes: info.archive_size,
             ..sink.progress.get()

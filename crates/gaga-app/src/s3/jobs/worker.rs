@@ -544,10 +544,8 @@ impl Job {
     ) -> Result<ResumeReport> {
         let mut stats = ResumeReport::default();
         let (phase, _) = self.state()?;
-        match phase {
-            JobPhase::Completed => return Ok(stats),
-            JobPhase::Cancelled => return Err(JobFailure::Cancelled.error()),
-            _ => {}
+        if !phase.needs_resume()? {
+            return Ok(stats);
         }
         ctx.cancellation.check()?;
         self.db.execute("UPDATE job SET pause=0", []).map_err(sql)?;
@@ -603,11 +601,12 @@ impl Job {
         self.publish_index(s3, None, ctx, &mut stats)?;
         self.advance(JobPhase::Cleanup)?;
         self.clear_stage(s3)?;
-        self.finish(JobPhase::Completed)?;
+        self.cleanup_spool()?;
+        self.advance(JobPhase::Completed)?;
         Ok(stats)
     }
 
-    fn finish(&self, phase: JobPhase) -> Result<()> {
+    fn cleanup_spool(&self) -> Result<()> {
         remove_file(&self.dir.join("part"))?;
         remove_file(&self.dir.join("index.stage"))?;
         if self.direct_pack {
@@ -616,18 +615,22 @@ impl Job {
                 .execute_batch("DROP TABLE IF EXISTS done;")
                 .map_err(sql)?;
         }
-        self.advance(phase)?;
         Ok(())
     }
 
     pub(super) fn discard(&self, client: &S3Client) -> Result<()> {
-        match self.state()?.0 {
-            JobPhase::Cancelled | JobPhase::Completed => return Ok(()),
-            JobPhase::Completing | JobPhase::Publishing | JobPhase::Cleanup => {
-                return Err(JobFailure::Published.error());
-            }
-            _ => {}
-        }
+        self.state()?.0.cancel(
+            &self.db,
+            || Err(JobFailure::Published.error()),
+            || {
+                self.abort_uploads(client)?;
+                self.clear_stage(&client.s3)?;
+                self.cleanup_spool()
+            },
+        )
+    }
+
+    fn abort_uploads(&self, client: &S3Client) -> Result<()> {
         let mut stmt = self
             .db
             .prepare("SELECT key,upload_id FROM uploads")
@@ -656,7 +659,6 @@ impl Job {
                 }
             })?;
         }
-        self.clear_stage(&client.s3)?;
-        self.finish(JobPhase::Cancelled)
+        Ok(())
     }
 }
