@@ -835,10 +835,24 @@ impl Desktop {
                 )
             })
             .children(page.rows.iter().enumerate().map(|(index, row)| {
+                let single = self.checked.is_empty();
                 let selected = index == self.selected;
                 let active = selected && focused;
-                let tint = if active {
+                let checked = self.checked.contains(&row.id);
+                let is_selected = if single { selected } else { checked };
+                let tint = if single && active {
                     theme.button_primary_foreground
+                } else if checked {
+                    theme.button_primary
+                } else if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                let checkbox_tint = if single && active {
+                    theme.button_primary_foreground
+                } else if checked {
+                    theme.button_primary
                 } else {
                     theme.muted_foreground
                 };
@@ -850,7 +864,7 @@ impl Desktop {
                 h_flex()
                     .id(("entry", row.id))
                     .role(Role::ListBoxOption)
-                    .aria_selected(selected)
+                    .aria_selected(is_selected)
                     .aria_label(row.path.clone())
                     .h(px(26.))
                     .flex_shrink_0()
@@ -858,11 +872,26 @@ impl Desktop {
                     .gap(px(6.))
                     .rounded(px(5.))
                     .when(index % 2 == 1, |r| r.bg(theme.foreground.opacity(0.045)))
-                    .when(selected, |r| r.bg(theme.foreground.opacity(0.13)))
-                    .when(active, |r| {
+                    .when(checked, |r| r.bg(theme.button_primary.opacity(0.18)))
+                    .when(single && selected && !checked, |r| {
+                        r.bg(theme.foreground.opacity(0.13))
+                    })
+                    .when(single && active, |r| {
                         r.bg(theme.button_primary)
                             .text_color(theme.button_primary_foreground)
                     })
+                    .when(!single && active, |r| {
+                        r.border_1().border_color(theme.button_primary)
+                    })
+                    .child(
+                        Icon::new(if checked {
+                            IconName::SquareCheck
+                        } else {
+                            IconName::Square
+                        })
+                        .with_size(px(14.))
+                        .text_color(checkbox_tint),
+                    )
                     .child(self.file_icon(row, 18., tint))
                     .child(
                         div()
@@ -873,9 +902,9 @@ impl Desktop {
                             .child(row.path.clone()),
                     )
                     .child(div().text_color(tint).text_size(px(12.)).child(size))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
-                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.click_select(index, event.modifiers(), window, cx);
+                    }))
             }))
             .vertical_scrollbar(&self.scroll);
         v_flex()
@@ -957,7 +986,108 @@ impl Desktop {
             .border_l_1()
             .border_color(theme.border)
             .bg(theme.sidebar);
-        let Some(row) = self.page.rows.get(self.selected) else {
+        let property = |label: &'static str, value: String| {
+            h_flex()
+                .items_start()
+                .gap_2()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().text_right().child(value))
+        };
+        let checked: Vec<&Row> = self
+            .page
+            .rows
+            .iter()
+            .filter(|row| self.checked.contains(&row.id))
+            .collect();
+        if checked.len() > 1 {
+            let detached = self
+                .browser
+                .as_ref()
+                .is_none_or(|browser| browser.report.pairing == Pairing::Unchecked);
+            let total = checked
+                .iter()
+                .fold(0u64, |total, row| total.saturating_add(row.original));
+            let folders = checked.iter().filter(|row| row.directory).count();
+            let files = checked.len() - folders;
+            let help = if detached {
+                "Open the matching .gga archive to extract files."
+            } else if folders == 0 {
+                "Extracts the selected files. Existing files are kept."
+            } else if files == 0 {
+                "Extracts the selected folders. Existing files are kept."
+            } else {
+                "Extracts the selected files and folders. Existing files are kept."
+            };
+            return panel.child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} items selected", checked.len())),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .pt_3()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Information"),
+                    )
+                    .when(files > 0, |panel| {
+                        panel.child(property(
+                            if folders > 0 {
+                                "Selected file size"
+                            } else {
+                                "Total size"
+                            },
+                            bytes(total),
+                        ))
+                    })
+                    .when(files > 0, |panel| {
+                        panel.child(property("Files", files.to_string()))
+                    })
+                    .when(folders > 0, |panel| {
+                        panel.child(property("Folders", folders.to_string()))
+                    })
+                    .child(div().mt_2().border_t_1().border_color(theme.border).pt_4())
+                    .when(!detached, |p| {
+                        p.child(
+                            Button::new("extract")
+                                .primary()
+                                .small()
+                                .rounded(px(7.))
+                                .h(px(27.))
+                                .label("Extract Selected…")
+                                .disabled(self.is_locked())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.extract(window, cx)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(help),
+                    ),
+            );
+        }
+        let row = if checked.len() == 1 {
+            checked.first().copied()
+        } else {
+            self.page.rows.get(self.selected)
+        };
+        let Some(row) = row else {
             return panel.child(
                 div()
                     .size_full()
@@ -979,19 +1109,6 @@ impl Desktop {
             "Includes all contents. Existing files are kept."
         } else {
             "Keeps the original path. Existing files are kept."
-        };
-        let property = |label: &'static str, value: String| {
-            h_flex()
-                .items_start()
-                .gap_2()
-                .text_size(px(12.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                )
-                .child(div().flex_1().min_w_0().text_right().child(value))
         };
         panel.child(
             v_flex()

@@ -51,9 +51,12 @@ jobs.
 
 Use **⌘F** to filter by a substring of the full path, then **↓** or
 **Enter** to focus the results. Use the arrow keys to select a file or
-directory and **Page Up** or **Page Down** to change pages. Press **⌘I**
-to show or hide the inspector. Press **Enter** in the list or **⇧⌘E** to
-choose a destination, even with the inspector hidden.
+directory and **Page Up** or **Page Down** to change pages. Press
+**Space** to check entries, **Shift+↑/↓** to extend a range,
+**⌘-click** / **Ctrl-click** to toggle one row and **⌘A** / **Ctrl+A** to
+select the current page. Press **Esc** in the list to clear a selection. The inspector shows totals for multiple selected entries.
+Press **⌘I** to show or hide the inspector. Press **Enter** in the list
+or **⇧⌘E** to choose a destination, even with the inspector hidden.
 Press **Esc** to cancel an operation. Names such as `[a]*` are literal.
 Extraction preserves relative paths and refuses to overwrite existing
 files. After cancellation or failure, previously extracted files remain.

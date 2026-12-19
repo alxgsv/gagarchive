@@ -112,6 +112,13 @@ impl Desktop {
                     .on_action(
                         cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_inspector(cx)),
                     )
+                    .on_action(cx.listener(|this, _: &input::SelectAll, window, cx| {
+                        if this.focus.is_focused(window) {
+                            this.select_all_page(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
             })
             .when(idle && self.can_extract(), |root| {
                 root.on_action(cx.listener(|this, _: &ExtractSelection, w, cx| this.extract(w, cx)))

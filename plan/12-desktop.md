@@ -23,6 +23,10 @@ return later to browse or recover a file without using the terminal.
 - [x] Bind cancellation to the active operation. Filter the in-memory
   listing synchronously and keep focus in the input during IME composition.
   Exercise the window with [GPUI regression tests](../desktop/src/tests.rs).
+- [x] Select multiple entries on the current page with Space,
+  Shift+arrows or pointer modifiers, select the page with the platform
+  select-all shortcut, show selection totals in the inspector, and extract
+  the literal paths together.
 - [x] Create a local archive from a folder or file through **New Archive…**
   or by dropping a folder. Choose compression, an optional external index
   and resumable packing, choose the destination in a native picker, show
@@ -55,8 +59,8 @@ deferred until after the first release.
   creation. Local creation already warns about temporary staging space.
 - [ ] Show confirmed bytes and retry state for S3 jobs separately. Explain
   when source changes or expired credentials require attention.
-- [ ] Preview available content and support multiple selections.
-  For cold files, show the whole archive size,
+- [ ] Preview available content and support multiple selections for
+  cold files. For cold files, show the whole archive size,
   selected file size, tier and expiration. Require an explicit restore action.
   Query S3 status by archive URI and version on relaunch. Use literal
   paths for clicked entries and the shared glob selection for patterns.

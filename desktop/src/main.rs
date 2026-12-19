@@ -13,7 +13,7 @@ use gaga_app::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -130,14 +130,21 @@ impl JobOutcome {
 
 enum Request {
     Open,
-    Extract { browser: Arc<Browser>, row: Row },
-    Create { options: CreateOptions },
+    Extract {
+        browser: Arc<Browser>,
+        ids: Vec<usize>,
+        folders: usize,
+    },
+    Create {
+        options: CreateOptions,
+    },
 }
 
 enum Outcome {
     Opened(Arc<Browser>),
     Extracted {
-        directory: bool,
+        count: usize,
+        folders: usize,
     },
     Created {
         destination: PathBuf,
@@ -211,6 +218,8 @@ struct Desktop {
     filter: Entity<InputState>,
     page: Page,
     selected: usize,
+    checked: BTreeSet<usize>,
+    anchor: Option<usize>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     busy: Option<Busy>,
@@ -246,6 +255,8 @@ impl Desktop {
             filter,
             page: Page::default(),
             selected: 0,
+            checked: BTreeSet::new(),
+            anchor: None,
             focus,
             scroll: ScrollHandle::default(),
             busy: None,
@@ -269,18 +280,142 @@ impl Desktop {
         if let Some(browser) = &self.browser {
             self.page = browser.page(&self.filter.read(cx).value(), offset);
             self.selected = 0;
+            self.checked.clear();
+            self.anchor = None;
             self.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_locked() && index < self.page.rows.len() {
+        if !self.is_locked()
+            && let Some(row) = self.page.rows.get(index)
+        {
             self.selected = index;
+            self.anchor = Some(row.id);
             self.scroll.scroll_to_item(index);
             self.focus.focus(window, cx);
             cx.notify();
         }
+    }
+
+    fn select_range(&mut self, anchor: usize, target: usize) {
+        let Some(anchor_index) = self.page.rows.iter().position(|row| row.id == anchor) else {
+            return;
+        };
+        let Some(target_index) = self.page.rows.iter().position(|row| row.id == target) else {
+            return;
+        };
+        let (low, high) = if anchor_index <= target_index {
+            (anchor_index, target_index)
+        } else {
+            (target_index, anchor_index)
+        };
+        for row in &self.page.rows[low..=high] {
+            self.checked.insert(row.id);
+        }
+        self.selected = target_index;
+        self.scroll.scroll_to_item(target_index);
+    }
+
+    fn click_select(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_locked() || modifiers.alt || modifiers.function {
+            return;
+        }
+        let Some(row) = self.page.rows.get(index) else {
+            return;
+        };
+        let id = row.id;
+        if modifiers.shift {
+            let anchor = self.anchor.unwrap_or_else(|| {
+                self.page
+                    .rows
+                    .get(self.selected)
+                    .map_or(id, |current| current.id)
+            });
+            if !self.checked.contains(&anchor)
+                && self.checked.is_empty()
+                && let Some(current) = self.page.rows.get(self.selected)
+            {
+                self.checked.insert(current.id);
+            }
+            self.anchor = Some(anchor);
+            self.select_range(anchor, id);
+        } else if modifiers.secondary(cx) {
+            if self.checked.is_empty()
+                && let Some(current) = self.page.rows.get(self.selected)
+                && current.id != id
+            {
+                self.checked.insert(current.id);
+            }
+            self.selected = index;
+            self.anchor = Some(id);
+            if !self.checked.remove(&id) {
+                self.checked.insert(id);
+            }
+        } else {
+            self.checked.clear();
+            self.selected = index;
+            self.anchor = Some(id);
+        }
+        self.scroll.scroll_to_item(self.selected);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        let Some(row) = self.page.rows.get(self.selected) else {
+            return;
+        };
+        let id = row.id;
+        self.anchor = Some(id);
+        if !self.checked.remove(&id) {
+            self.checked.insert(id);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn extend_selection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() || index >= self.page.rows.len() {
+            return;
+        }
+        let target = self.page.rows[index].id;
+        let anchor = self.anchor.unwrap_or_else(|| {
+            self.page
+                .rows
+                .get(self.selected)
+                .map_or(target, |row| row.id)
+        });
+        self.anchor = Some(anchor);
+        self.select_range(anchor, target);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn select_all_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() || self.page.rows.is_empty() {
+            return;
+        }
+        self.checked = self.page.rows.iter().map(|row| row.id).collect();
+        self.selected = self.selected.min(self.page.rows.len() - 1);
+        self.anchor = self.page.rows.get(self.selected).map(|row| row.id);
+        self.scroll.scroll_to_item(self.selected);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn has_selection(&self) -> bool {
+        !self.checked.is_empty() || self.page.rows.get(self.selected).is_some()
     }
 
     fn turn_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,18 +453,45 @@ impl Desktop {
         self.browser
             .as_ref()
             .is_some_and(|b| b.report.pairing != Pairing::Unchecked)
-            && self.page.rows.get(self.selected).is_some()
+            && self.has_selection()
     }
 
     fn extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<usize> = if self.checked.is_empty() {
+            self.page
+                .rows
+                .get(self.selected)
+                .map(|row| row.id)
+                .into_iter()
+                .collect()
+        } else {
+            self.checked.iter().copied().collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let folders = if self.checked.is_empty() {
+            usize::from(
+                self.page
+                    .rows
+                    .get(self.selected)
+                    .is_some_and(|row| row.directory),
+            )
+        } else {
+            self.page
+                .rows
+                .iter()
+                .filter(|row| row.directory && self.checked.contains(&row.id))
+                .count()
+        };
         if let Some(browser) = &self.browser
             && browser.report.pairing != Pairing::Unchecked
-            && let Some(row) = self.page.rows.get(self.selected)
         {
             self.choose(
                 Request::Extract {
                     browser: browser.clone(),
-                    row: row.clone(),
+                    ids,
+                    folders,
                 },
                 window,
                 cx,
@@ -856,9 +1018,14 @@ impl Desktop {
                     });
                     task.await
                 }
-                Request::Extract { browser, row } => {
+                Request::Extract {
+                    browser,
+                    ids,
+                    folders,
+                } => {
                     let task_token = token.clone();
                     let task_progress = Arc::clone(&progress);
+                    let count = ids.len();
                     let task = cx.background_spawn(async move {
                         let mut report = move |value: OperationProgress| {
                             if let Ok(mut stored) = task_progress.lock() {
@@ -870,10 +1037,8 @@ impl Desktop {
                             on_progress: &mut report,
                         };
                         browser
-                            .extract(row.id, &path, ctx)
-                            .map(|_| Outcome::Extracted {
-                                directory: row.directory,
-                            })
+                            .extract_ids(ids, &path, ctx)
+                            .map(|_| Outcome::Extracted { count, folders })
                     });
                     task.await
                 }
@@ -1033,15 +1198,21 @@ impl Desktop {
                         });
                         this.load_page(0, cx);
                     }
-                    Ok(Outcome::Extracted { directory }) => {
-                        this.notice = Some(
-                            if directory {
-                                "Folder extracted."
+                    Ok(Outcome::Extracted { count, folders }) => {
+                        let files = count - folders;
+                        this.notice = Some(if count == 1 {
+                            if folders == 1 {
+                                "Folder extracted.".into()
                             } else {
-                                "File extracted and verified."
+                                "File extracted and verified.".into()
                             }
-                            .into(),
-                        );
+                        } else if folders == 0 {
+                            format!("{count} files extracted and verified.")
+                        } else if files == 0 {
+                            format!("{count} folders extracted and verified.")
+                        } else {
+                            format!("{count} items extracted and verified.")
+                        });
                     }
                     Ok(Outcome::Created {
                         destination,
@@ -1161,10 +1332,32 @@ impl Desktop {
             return;
         }
         let plain = !key.modifiers.modified();
+        let shift_only = key.modifiers.shift && key.modifiers.number_of_modifiers() == 1;
+        let secondary_only =
+            key.modifiers.secondary(cx) && key.modifiers.number_of_modifiers() == 1;
         let last = self.page.rows.len().saturating_sub(1);
         match key.key.as_str() {
-            "enter" | "down" if typing && plain => self.select(0, window, cx),
+            "enter" | "down" if typing && plain => {
+                self.checked.clear();
+                self.anchor = None;
+                self.select(0, window, cx);
+            }
             _ if !self.focus.is_focused(window) => return,
+            "escape" if plain && !self.checked.is_empty() => {
+                self.checked.clear();
+                self.anchor = self.page.rows.get(self.selected).map(|row| row.id);
+                cx.notify();
+            }
+            "space" if plain => self.toggle_selection(window, cx),
+            "a" if secondary_only => self.select_all_page(window, cx),
+            "up" if shift_only => {
+                self.extend_selection(self.selected.saturating_sub(1), window, cx)
+            }
+            "down" if shift_only => {
+                self.extend_selection((self.selected + 1).min(last), window, cx)
+            }
+            "home" if shift_only => self.extend_selection(0, window, cx),
+            "end" if shift_only => self.extend_selection(last, window, cx),
             "up" if plain => self.select(self.selected.saturating_sub(1), window, cx),
             "down" if plain => self.select((self.selected + 1).min(last), window, cx),
             "home" if plain => self.select(0, window, cx),

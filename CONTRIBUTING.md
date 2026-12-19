@@ -91,7 +91,9 @@ offline browsing, literal extraction and changes between listing and
 extraction. For a manual check, follow the [desktop walkthrough](README.md#desktop-preview).
 Filter for `Фото/🪿` in both fixtures. The detached index should allow
 browsing only. Extract from the archive into a fresh directory, then repeat
-and check that the original file remains intact. Create an archive from a
+and check that the original file remains intact. Check several entries with
+**Space** and **Shift+↑/↓**, verify the inspector totals, then extract the
+selection into another fresh directory. Create an archive from a
 folder with **New Archive…** or by dropping the folder on the window, try
 the compression and external-index options, cancel the destination picker
 once, then confirm that the result opens and shows the source files. Try **Resumable** creation, or start a resumable job with

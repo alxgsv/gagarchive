@@ -93,28 +93,30 @@ impl Browser {
         }
     }
 
-    pub fn extract(
+    pub fn extract_ids(
         &self,
-        id: usize,
+        ids: impl IntoIterator<Item = usize>,
         destination: &Path,
         ctx: &mut OperationContext<'_>,
     ) -> Result<ReadReport> {
-        let row = self
-            .rows
-            .get(id)
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "select a listed entry"))?;
         if self.report.pairing == Pairing::Unchecked {
             return Err(Error::new(
                 ErrorKind::Unavailable,
                 "open the archive to extract files",
             ));
         }
-        Selection::literal([&row.path])?.extract_checked(
-            &self.options,
-            &self.report,
-            destination,
-            ctx,
-        )
+        let mut paths = Vec::new();
+        for id in ids {
+            let row = self
+                .rows
+                .get(id)
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "select a listed entry"))?;
+            paths.push(row.path.as_str());
+        }
+        if paths.is_empty() {
+            return Err(Error::new(ErrorKind::NotFound, "select a listed entry"));
+        }
+        Selection::literal(paths)?.extract_checked(&self.options, &self.report, destination, ctx)
     }
 }
 
@@ -142,7 +144,11 @@ mod tests {
         assert_eq!(result.total, 1);
         assert_eq!(result.rows[0].path, "Фото/🪿");
         let out = temp.path().join("out");
-        assert!(browser.extract(result.rows[0].id, &out, &mut ctx).is_err());
+        assert!(
+            browser
+                .extract_ids([result.rows[0].id], &out, &mut ctx)
+                .is_err()
+        );
         assert!(!out.exists());
     }
 
@@ -168,7 +174,9 @@ mod tests {
         assert_eq!(last.rows.len(), 1);
         assert_eq!(last.rows[0].id, PAGE + 1);
         let out = root.path().join("out");
-        archive.extract(last.rows[0].id, &out, &mut ctx).unwrap();
+        archive
+            .extract_ids([last.rows[0].id], &out, &mut ctx)
+            .unwrap();
         assert_eq!(
             fs::read_to_string(out.join(format!("note-{PAGE:03}"))).unwrap(),
             PAGE.to_string()
@@ -193,16 +201,16 @@ mod tests {
         assert_eq!(browser.report.pairing, Pairing::Matched);
         let selected = browser.page("[a]*", 0).rows[0].id;
         let out = temp.path().join("out");
-        browser.extract(selected, &out, &mut ctx).unwrap();
+        browser.extract_ids([selected], &out, &mut ctx).unwrap();
         assert_eq!(fs::read_to_string(out.join("[a]*")).unwrap(), "[a]*");
         assert!(!out.join("another").exists());
-        assert!(browser.extract(selected, &out, &mut ctx).is_err());
-        assert!(browser.extract(usize::MAX, &out, &mut ctx).is_err());
+        assert!(browser.extract_ids([selected], &out, &mut ctx).is_err());
+        assert!(browser.extract_ids([usize::MAX], &out, &mut ctx).is_err());
         fs::remove_file(path.with_extension("ggi")).unwrap();
         let target = temp.path().join("changed");
         assert_eq!(
             browser
-                .extract(selected, &target, &mut ctx)
+                .extract_ids([selected], &target, &mut ctx)
                 .unwrap_err()
                 .kind(),
             ErrorKind::SourceChanged
@@ -212,5 +220,51 @@ mod tests {
             Browser::open(path, &mut ctx).unwrap().report.pairing,
             Pairing::Embedded
         );
+    }
+
+    #[test]
+    fn multiple_literal_ids_extract_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("source");
+        fs::create_dir(&input).unwrap();
+        for path in ["[a]*", "another", "<b>"] {
+            fs::write(input.join(path), path).unwrap();
+        }
+        let path = temp.path().join("private.gga");
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        gaga_app::pack(&gaga_app::PackOptions::new(input, &path), &mut ctx).unwrap();
+        let browser = Browser::open(path, &mut ctx).unwrap();
+        let rows = browser.page("", 0);
+        let selected: Vec<usize> = rows
+            .rows
+            .iter()
+            .filter(|row| matches!(row.path.as_str(), "[a]*" | "<b>"))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(selected.len(), 2);
+        let out = temp.path().join("out");
+        browser
+            .extract_ids(selected.iter().copied(), &out, &mut ctx)
+            .unwrap();
+        assert_eq!(fs::read_to_string(out.join("[a]*")).unwrap(), "[a]*");
+        assert_eq!(fs::read_to_string(out.join("<b>")).unwrap(), "<b>");
+        assert!(!out.join("another").exists());
+        let empty = temp.path().join("empty");
+        assert_eq!(
+            browser
+                .extract_ids([], &empty, &mut ctx)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!empty.exists());
+        let invalid = temp.path().join("invalid");
+        assert!(
+            browser
+                .extract_ids([selected[0], usize::MAX], &invalid, &mut ctx)
+                .is_err()
+        );
+        assert!(!invalid.exists());
     }
 }

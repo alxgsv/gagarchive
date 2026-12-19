@@ -1050,6 +1050,140 @@ fn job_controls_refuse_cancel_after_cleanup_starts() {
 }
 
 #[gpui_kit::test]
+fn multiple_selection_extracts_checked_entries(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let archive = root.path().join("multi.gga");
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    gaga_app::pack(&gaga_app::PackOptions::new(&input, &archive), &mut ctx).unwrap();
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, archive);
+    ui.update(cx, |w, cx| {
+        w.press("down", cx);
+        w.press("space", cx);
+        w.press("down", cx);
+        w.press("space", cx);
+        let view = ui.view.read(cx);
+        assert_eq!(view.checked.len(), 2);
+        assert_eq!(view.selected, 1);
+        assert!(view.has_selection());
+        w.click("extract", cx);
+    });
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().to_path_buf();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.directories && !options.files);
+        Some(vec![target])
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(out.path().join("alpha.txt")).unwrap(),
+        "alpha.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(out.path().join("beta.txt")).unwrap(),
+        "beta.txt"
+    );
+    assert!(!out.path().join("gamma.txt").exists());
+    ui.update(cx, |_, cx| {
+        assert!(
+            ui.view
+                .read(cx)
+                .notice
+                .as_ref()
+                .unwrap()
+                .contains("2 files extracted")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shift_range_and_select_all_build_page_selection(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let archive = root.path().join("range.gga");
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    gaga_app::pack(&gaga_app::PackOptions::new(&input, &archive), &mut ctx).unwrap();
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, archive);
+    ui.update(cx, |w, cx| {
+        w.press("cmd-a", cx);
+        assert!(ui.view.read(cx).checked.is_empty());
+        w.press("down", cx);
+        w.press("shift-down", cx);
+        w.press("shift-down", cx);
+        let view = ui.view.read(cx);
+        assert_eq!(view.selected, 2);
+        assert_eq!(view.checked.len(), 3);
+        w.press("escape", cx);
+        assert!(ui.view.read(cx).checked.is_empty());
+        w.press("space", cx);
+        assert_eq!(ui.view.read(cx).checked.len(), 1);
+        w.press("space", cx);
+        assert!(ui.view.read(cx).checked.is_empty());
+        w.press("cmd-a", cx);
+        assert_eq!(ui.view.read(cx).checked.len(), 4);
+        assert_eq!(ui.view.read(cx).selected, 2);
+    });
+}
+
+#[gpui_kit::test]
+fn pointer_modifiers_toggle_and_extend_selection(cx: &mut TestAppContext) {
+    use gpui_kit::Modifiers;
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let archive = root.path().join("clicks.gga");
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    gaga_app::pack(&gaga_app::PackOptions::new(&input, &archive), &mut ctx).unwrap();
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, archive);
+    let secondary = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            view.click_select(0, Modifiers::default(), w, cx)
+        });
+        assert!(ui.view.read(cx).checked.is_empty());
+        ui.view
+            .update(cx, |view, cx| view.click_select(2, secondary, w, cx));
+        let view = ui.view.read(cx);
+        assert_eq!(view.checked.len(), 2);
+        assert!(view.checked.contains(&0));
+        assert!(view.checked.contains(&2));
+        ui.view.update(cx, |view, cx| {
+            view.click_select(
+                1,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+        });
+        assert_eq!(ui.view.read(cx).checked.len(), 3);
+    });
+}
+
+#[gpui_kit::test]
 fn modified_navigation_does_not_select_or_extract(cx: &mut TestAppContext) {
     let ui = Fixture::new(cx);
     ui.open(cx, "unicode.gga");
