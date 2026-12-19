@@ -1,0 +1,32 @@
+# 12. Build the desktop archive manager
+
+**Depends on** [08](08-resumability.md), [09](09-restore.md),
+[10](10-catalog.md), and [11](11-onboarding.md).
+**Outcome.** A personal user can archive a folder, close the app, and
+return later to browse or recover a file without using the terminal.
+
+## Work
+
+- [ ] Connect Tauri commands to the public Application API in-process. Keep
+  credentials in the native provider. Expose only the data and actions
+  needed by the UI. Share profiles, named sources, and jobs with the CLI.
+- [ ] Subscribe to typed job events. Map user actions to the same pause,
+  resume, cancel, setup, and restore methods used by headless callers.
+  Keep retries, safe extraction, and SQLite access in the libraries.
+- [ ] Support opening an archive or a detached index, dragging in a source
+  folder, choosing local or S3 output, and reviewing storage estimates.
+  Present a matched archive and index together with a visible pairing state.
+- [ ] Show file counts, bytes processed, bytes confirmed, and retry state
+  separately. Offer pause, resume, and explicit cancellation. Explain when
+  source changes or expired credentials require attention.
+- [ ] Add offline browsing, search, preview of available content, and
+  extraction. For cold files, show the whole restore size, selected file
+  size, tier, and expiration. Require an explicit restore action.
+
+## Acceptance
+
+Run the desktop app with the `gaga` binary absent. Separately, start a job
+in the CLI, pause it, and resume it in the app. Verify simultaneous
+writers cannot take the same job. Quit during a simulated restore, relaunch,
+and recover a selected file. Test offline browsing of Unicode names and
+keyboard-only operation. Previewing a cold file never requests restoration.

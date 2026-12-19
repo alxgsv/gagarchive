@@ -1,0 +1,38 @@
+# 11. Guide a personal user through AWS setup
+
+**Depends on** [06](06-aws-access.md), [09](09-restore.md), and
+[10](10-catalog.md). **Outcome.** A first-time user can set up an archive
+location without placing long-lived AWS keys in a shell profile.
+
+## Work
+
+- [ ] Write a walkthrough for creating an account, securing it, choosing a
+  region, creating a private bucket, and granting scoped access. Include
+  an existing-bucket path and instructions for a role-backed AWS machine.
+- [ ] Document temporary browser login and IAM Identity Center setup,
+  checking account identity, renewing access, and diagnosing denied
+  operations. Show how to use an existing profile without changing it.
+- [ ] Separate provisioning permissions from daily access to a chosen
+  prefix. Include index discovery, upload recovery, restore, and scoped
+  cleanup of staging objects. Document optional encryption-key permissions.
+  Avoid requiring bucket administration or deletion of published archives
+  for routine use.
+- [ ] Explain storage, request, retrieval, and transfer charges, retention
+  terms, and the tradeoff between archive size and restore cost. Explain
+  how incomplete-upload cleanup affects the recovery window.
+- [ ] Expose separate inspect, plan, and apply operations in the Application
+  API. Return account, region, prefix, storage classes, configuration changes,
+  and required permissions as structured data. Preserve unrelated settings.
+  Apply only the changes in the approved plan.
+- [ ] Build the optional `gaga init` wizard over these calls for existing
+  or new buckets. Let interactive clients present the plan and ask for
+  confirmation. An unattended caller can request a read-only check.
+
+## Acceptance
+
+Follow the guide from a clean local configuration through a small upload,
+offline listing, and verified retrieval. Test the wizard with a simulated
+account, including denied provisioning, an existing bucket, and cancellation.
+The same inputs produce the same plan through the library and the wizard.
+The preview makes no changes. A routine operator can use a configured source
+without permission to create or configure buckets.

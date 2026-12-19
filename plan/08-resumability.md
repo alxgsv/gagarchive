@@ -1,0 +1,89 @@
+# 08. Resume interrupted local and S3 jobs
+
+**Depends on** [04](04-local-cli.md) and [07](07-direct-s3.md).
+**Outcome.** After a network outage, reboot, or expired session, a user can
+continue the same job without retransmitting confirmed, matching parts.
+
+```sh
+gaga jobs
+gaga pause <job-id>
+gaga resume <job-id>
+gaga cancel <job-id>
+```
+
+## Application API
+
+- [ ] Expose job creation, listing, status, progress subscription, pause,
+  resume, and cancellation from `gaga-app`. Use durable job IDs so another
+  process can reopen a job after the originating client exits.
+- [ ] Define allowed transitions, repeat requests, and terminal outcomes
+  once. Distinguish dropping a listener, pausing work, and discarding a
+  job. Expose a stable error for an operation that cannot be resumed.
+  Keep replay logic and journal storage outside `gaga-core`.
+- [ ] Have the CLI map Ctrl+C to pause for resumable jobs. Keep explicit
+  cancellation separate. Headless callers invoke the same methods directly.
+
+## Persist progress
+
+- [ ] Give each job a private working directory and a single-writer lock.
+  Use a versioned SQLite journal separate from the rebuildable search
+  catalog. Store the input inventory, UUID, output identity, profile
+  reference, encoder settings, multipart upload ID, part receipts, and
+  paths to durable spool files. Exclude credentials.
+- [ ] Track the writer position and upload receipts independently. Parts can
+  finish out of order and one file can span multiple parts. Record verified
+  file boundaries, input checksums for replay, archive byte positions, index
+  spool lengths, and the last contiguous confirmed output range.
+- [ ] Flush spool bytes before committing a checkpoint that references them.
+  Keep the exact bytes of unacknowledged parts. Commit receipts before
+  releasing part files. Apply backpressure when the spool budget is full.
+  On local restart verify and truncate the incomplete output and index to a
+  consistent checkpoint. Never append to an already published archive.
+
+## Recover safely
+
+- [ ] Retry transient failures with bounded backoff.
+  Reload credentials on resume and confirm the destination identity.
+  Reconcile all pages of [ListParts](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html)
+  against the journal. Retain matching receipts. If an acknowledgment was
+  lost, resend the exact buffered part with its original number and persist
+  the returned ETag. Use the journal for completion, as recommended in the
+  [multipart guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html).
+- [ ] Freeze the initial file list. Ignore later additions. Preserve completed
+  files already represented by durable data. Pause on missing or changed
+  pending inputs. For an interrupted file, re-read and verify the prefix
+  needed to rebuild hashing and compression state. For Zstandard, replay
+  from the file boundary with the recorded encoder and verify emitted bytes
+  against prior checksums. Stop on divergence. Never join two revisions.
+- [ ] Persist distinct phases for writing, staging the index, completing the
+  archive, publishing the index, and cleanup. On an ambiguous completion
+  response check object identity, size, and available checksums before
+  retrying. Recover a missing final index from staging, including after loss
+  of the local journal. Check collisions before publishing.
+- [ ] Distinguish cancellation, missing upload IDs, expired credentials, and
+  unavailable inputs. If lifecycle cleanup removed the upload, explain why
+  a new upload is required. Explicit cancellation aborts unfinished uploads
+  and cleans up owned temporary data. Preserve published objects and the
+  only recoverable external index.
+
+## Acceptance
+
+Inject each failure through the public Application API. Reopen paused jobs
+from a fresh process using only the job ID and configured workspace. Compare
+the restored tree with the original fixture and validate the archive and index.
+
+| Interruption | Required result |
+| --- | --- |
+| Network drop during a part | Retry that part without restarting the archive |
+| Process death after S3 accepts a part, before receipt commit | Reconcile uncertainty without skipping or duplicating data |
+| Reboot in a large Store file or Zstandard frame | Rebuild state and reuse matching confirmed output |
+| Source mutation during downtime | Stop before mixing file versions |
+| Disk full or truncated local spool | Roll back safely or report what cannot be recovered |
+| Session expires or machine role rotates | Reacquire access without persisting credentials |
+| Completion response lost or final index write interrupted | Reconcile the archive and publish only the missing index |
+| Two workers resume one job | Only one worker proceeds |
+| Explicit cancel or remote lifecycle cleanup | No false success, no deletion of a completed archive |
+
+Verify bounded disk use, bytes reread locally, and bytes retransmitted
+separately. Resume state belongs to the implementation. The v1 format stays
+unchanged.
