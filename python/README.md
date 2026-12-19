@@ -171,6 +171,19 @@ Ctrl+C or an exception in the callback also cancels the operation and the
 token. The original exception is raised once the operation has stopped. If it
 arrives with the final update, the output already exists.
 
+Calls that only read do not wait for a server that has stopped answering:
+`Source.http()`, `verify()`, `list_entries()` and the read-only methods of
+`S3Client`. Their thread ends in the background. Calls that write return only
+after they have cleaned up. Extraction over HTTP can take as long as the
+`timeout` of the source, 30 seconds by default, and again for each retry.
+
+### Processes that fork
+
+Local operations work on both sides of `os.fork()`. Do not continue an
+iterator from `list_entries()` or a stream from `Reader.open()` in the other
+process, open it again there. Use S3 for the first time after the fork: a
+child cannot rely on it once the parent has used it.
+
 ### Resume local packing
 
 ```python
