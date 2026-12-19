@@ -1,0 +1,158 @@
+module Gagarchive
+  # Optional. Needs the gem gagarchive-s3 and `require "gagarchive/s3"`.
+  module S3
+    type storage_class = "DEEP_ARCHIVE" | "STANDARD"
+    type tier = :bulk | :standard
+
+    class Client
+      def self.native: (untyped client) -> untyped
+      def initialize: (?profile: String?, ?region: String?) -> void
+      def identity: () -> Identity
+      def head: (String uri) -> ObjectMetadata
+      def list_objects: (String prefix, ?batch_size: Integer, ?cancel: App::CancellationToken?) -> Enumerator[ObjectSummary, untyped]
+                      | (String prefix, ?batch_size: Integer, ?cancel: App::CancellationToken?) { (ObjectSummary) -> void } -> nil
+      def open: (String uri, ?version_id: String?, ?index_uri: String?, ?cancel: App::CancellationToken?) -> App::Source
+      def pack: (Gagarchive::path source, String destination, ?compression: App::compression, ?storage_class: storage_class, ?part_bytes: Integer?, ?work_dir: Gagarchive::path?, ?max_inventory_bytes: Integer?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) -> Transfer
+              | [T] (Gagarchive::path source, String destination, ?compression: App::compression, ?storage_class: storage_class, ?part_bytes: Integer?, ?work_dir: Gagarchive::path?, ?max_inventory_bytes: Integer?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) { (Transfer) -> T } -> T
+      def upload: (Gagarchive::path archive, String destination, ?storage_class: storage_class, ?part_bytes: Integer?, ?work_dir: Gagarchive::path?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) -> Transfer
+                | [T] (Gagarchive::path archive, String destination, ?storage_class: storage_class, ?part_bytes: Integer?, ?work_dir: Gagarchive::path?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) { (Transfer) -> T } -> T
+      def restore_status: (String uri, ?version_id: String?) -> RestoreStatus
+      def plan_restore: (String uri, ?version_id: String?, ?tier: tier, ?days: Integer) -> RestorePlan
+      def restore: (String uri, ?version_id: String?, ?tier: tier, ?days: Integer, ?cancel: App::CancellationToken?) -> RestorePlan
+      def recover_index: (String stage_uri, ?part_bytes: Integer?, ?work_dir: Gagarchive::path?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) ?{ (App::Progress) -> void } -> RecoveryReport
+    end
+
+    class Transfer
+      def self.use: (untyped native) ?{ (Transfer) -> untyped } -> untyped
+      def initialize: (untyped native) -> void
+      def plan: () -> TransferPlan
+      def execute: (?cancel: App::CancellationToken?) ?{ (App::Progress) -> void } -> TransferReport
+      def close: () -> nil
+      def closed?: () -> bool
+    end
+
+    class UploadJobs
+      def initialize: (Gagarchive::path root) -> void
+      def create_pack: (Client client, Gagarchive::path source, String destination, ?compression: App::compression, ?storage_class: storage_class, ?part_bytes: Integer?, ?max_inventory_bytes: Integer?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) -> UploadJob
+      def create_upload: (Client client, Gagarchive::path archive, String destination, ?storage_class: storage_class, ?part_bytes: Integer?, ?limits: App::Limits?, ?cancel: App::CancellationToken?) -> UploadJob
+      def open: (String id) -> UploadJob
+      def list: () -> Array[UploadJobStatus]
+    end
+
+    class UploadJob
+      attr_reader id: String
+      def initialize: (untyped native, String id) -> void
+      def status: () -> UploadJobStatus
+      def pause: () -> nil
+      def resume: (Client client, ?cancel: App::CancellationToken?) ?{ (App::Progress) -> void } -> ResumeReport
+      def cancel: (Client client) -> nil
+    end
+
+    class Identity < Data
+      attr_reader account: String
+      attr_reader arn: String
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class ObjectMetadata < Data
+      attr_reader size: Integer
+      attr_reader version_id: String?
+      attr_reader etag: String?
+      attr_reader storage_class: String
+      attr_reader restore: String?
+      attr_reader archive_status: String?
+      attr_reader archive_id: String?
+      attr_reader index_sha256: String?
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class ObjectSummary < Data
+      attr_reader uri: String
+      attr_reader key: String
+      attr_reader size: Integer
+      attr_reader storage_class: String
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class RestoreStatus < Data
+      attr_reader object: ObjectMetadata
+      attr_reader state: :online | :cold | :restoring | :restored | :expired
+      attr_reader available: bool
+      attr_reader expires_at: Time?
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+      def self.build: (*untyped) -> instance
+    end
+
+    class RestorePlan < Data
+      attr_reader before: RestoreStatus
+      attr_reader tier: tier
+      attr_reader days: Integer
+      attr_reader action: :would_request | :accepted | :already_in_progress | :already_available
+      attr_reader restore_bytes: Integer
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+      def self.build: (*untyped) -> instance
+    end
+
+    class RecoveryReport < Data
+      attr_reader archive: String
+      attr_reader index: String
+      attr_reader archive_id: String
+      attr_reader index_size: Integer
+      attr_reader already_published: bool
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class TransferPlan < Data
+      attr_reader archive: String
+      attr_reader index: String
+      attr_reader stage: String
+      attr_reader archive_id: String
+      attr_reader storage_class: String
+      attr_reader max_archive_bytes: Integer
+      attr_reader max_index_bytes: Integer
+      attr_reader part_bytes: Integer
+      attr_reader scratch_bytes: Integer
+      attr_reader job_dir: String
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class TransferReport < Data
+      attr_reader archive: App::PackReport
+      attr_reader index_sha256: String
+      attr_reader parts: Integer
+      attr_reader peak_part_bytes: Integer
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class UploadJobStatus < Data
+      attr_reader id: String
+      attr_reader phase: Symbol
+      attr_reader running: bool
+      attr_reader pause_requested: bool
+      attr_reader confirmed_bytes: Integer
+      attr_reader archive_bytes: Integer
+      attr_reader archive_bytes_estimated: bool
+      attr_reader direct_pack: bool
+      attr_reader profile: String?
+      attr_reader region: String?
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+
+    class ResumeReport < Data
+      attr_reader sent_bytes: Integer
+      attr_reader reused_bytes: Integer
+      attr_reader source_bytes_read: Integer
+      def self.new: (*untyped) -> instance
+                  | (**untyped) -> instance
+    end
+  end
+end
