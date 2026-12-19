@@ -76,6 +76,41 @@ only available index while its archive is cold.
 names across the bucket. All writers also share the staging area at the
 bucket root. Use separate buckets for mutually untrusted writers.
 
+### Create a bucket with gaga
+
+Skip this section if you already have a bucket. For a new bucket you
+can use a provisioning profile instead of the console. Follow
+[sign-in](#4-choose-one-way-to-sign-in) for that identity first. Grant
+`s3:ListBucket` and `s3:CreateBucket` on the chosen bucket ARN to the
+provisioner. Leave creation rights out of daily access.
+
+Choose a unique [general purpose bucket name](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html)
+in the shared namespace. Replace the example name, profile and region.
+In **us-east-1**, create the bucket in the console. Repeating
+[CreateBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html)
+there can reset ACLs on an existing bucket, so `gaga` only checks existing
+buckets in that region.
+
+```sh
+destination=s3://example-gaga-backup/archives/
+gaga init "$destination" --profile provision --region eu-west-1 --create-bucket --dry-run --json
+```
+
+Check the account, role ARN, region and name in the `setup_plan` row.
+The only planned change should be `create_bucket`. The displayed storage
+classes are upload defaults. They do not configure lifecycle rules.
+If everything matches, run the interactive command.
+
+```sh
+gaga init "$destination" --profile provision --region eu-west-1 --create-bucket
+```
+
+Review the fresh plan. Type the exact bucket name to confirm or press
+Enter to cancel. The CLI rechecks the caller and destination, then sends
+one creation request using S3's private defaults. It creates no objects
+or IAM grants. If the response is lost, run `gaga init` without
+`--create-bucket` to check the outcome. Continue with daily access below.
+
 ## 3. Grant daily access
 
 Start with the [daily IAM policy](aws-daily-policy.json) for a same-account
@@ -174,9 +209,19 @@ gaga_backup() {
 gaga_backup whoami
 ```
 
-Stop if the account ID or principal ARN is unexpected. A successful
-identity check alone tells you nothing about bucket access. Test listing
-separately. An empty result with exit status zero is fine.
+Stop if the account ID or principal ARN is unexpected. For a bucket in
+the same account, check the prefix before uploading. This uses
+[ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
+with a one-key limit and [HeadBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html)
+with the expected owner. It checks region and listing access. Verify
+privacy, lifecycle rules and write access separately.
+
+```sh
+gaga_backup init "s3://$bucket/archives/" --dry-run
+```
+
+To find existing indexes, list the prefix. An empty result with exit
+status zero is fine. A large prefix can require multiple requests.
 
 ```sh
 gaga_backup objects "s3://$bucket/archives/" --indexes-only

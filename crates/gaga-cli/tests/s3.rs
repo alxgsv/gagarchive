@@ -496,3 +496,151 @@ fn empty_version_is_rejected_before_loading_aws_settings() {
     }
     assert!(server.trace().is_empty());
 }
+
+#[test]
+fn init_existing_and_preview_do_not_prompt_or_write() {
+    for (bucket, create) in [("setup-existing", false), ("setup-new", true)] {
+        let server = Server::start();
+        let root = tempfile::tempdir().unwrap();
+        let mut cli = command(&server, root.path());
+        env_keys(&mut cli).args(["init", &format!("s3://{bucket}/archives/"), "--json"]);
+        if create {
+            cli.args(["--create-bucket", "--dry-run"]);
+        }
+        let plan: serde_json::Value = serde_json::from_str(&run(&mut cli, &[], 0)).unwrap();
+        assert_eq!(plan["event"], "setup_plan");
+        assert_eq!(plan["account"], "123456789012");
+        assert_eq!(plan["region"], "us-west-2");
+        assert_eq!(plan["bucket"], bucket);
+        assert_eq!(plan["prefix"], "archives/");
+        assert_eq!(plan["bucket_exists"], !create);
+        assert_eq!(plan["archive_class"], "DEEP_ARCHIVE");
+        assert_eq!(plan["index_class"], "STANDARD");
+        if create {
+            assert_eq!(plan["changes"], serde_json::json!(["create_bucket"]));
+            assert_eq!(
+                plan["required_permissions"],
+                serde_json::json!(["s3:ListBucket", "s3:CreateBucket"])
+            );
+        } else {
+            assert_eq!(plan["changes"], serde_json::json!([]));
+            assert_eq!(
+                plan["required_permissions"],
+                serde_json::json!(["s3:ListBucket"])
+            );
+        }
+        let trace = server.trace();
+        assert!(trace.iter().all(|r| r.method != "PUT"));
+        assert_eq!(trace.len(), if create { 2 } else { 3 });
+    }
+}
+
+#[test]
+fn init_requires_the_exact_bucket_and_fresh_approval() {
+    use std::io::Write;
+    let longest = format!("setup-{}", "x".repeat(57));
+    let truncated = format!("{longest}\r\r\rno\n");
+    for (bucket, input, code) in [
+        ("setup-new", "", 130),
+        ("setup-new", "\n", 130),
+        ("setup-new", "yes\n", 130),
+        ("setup-new", "setup-other\n", 130),
+        (longest.as_str(), truncated.as_str(), 130),
+        ("setup-new", "setup-new\r\r\n", 130),
+        ("setup-new", "setup-new\r\n", 0),
+        ("setup-new", "setup-new\n", 0),
+        ("setup-denied", "setup-denied\n", 11),
+        ("setup-race", "setup-race\n", 8),
+    ] {
+        let server = Server::start();
+        let root = tempfile::tempdir().unwrap();
+        let mut child = env_keys(&mut command(&server, root.path()))
+            .args([
+                "init",
+                &format!("s3://{bucket}/archives/"),
+                "--create-bucket",
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert!(stderr.contains(&format!("Type {bucket}")));
+        let rows = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows[0]["event"], "setup_plan");
+        assert_eq!(rows.len(), if code == 0 { 2 } else { 1 });
+        if code == 0 {
+            assert_eq!(
+                rows[1],
+                serde_json::json!({"event":"bucket_created","bucket":bucket})
+            );
+        }
+        let writes = server.trace().iter().filter(|r| r.method == "PUT").count();
+        assert_eq!(writes, usize::from(matches!(code, 0 | 11)));
+    }
+}
+
+#[test]
+fn init_rejects_bad_destinations_and_missing_buckets_without_creating() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    for uri in [
+        "s3://setup-new/archives/a.gga",
+        "s3://setup-new/.gaga/jobs/",
+        "s3://setup-special--x-s3/archives/",
+        "s3://setup-point-s3alias/archives/",
+        "file.gga",
+    ] {
+        run(
+            command(&server, root.path()).env_remove("AWS_REGION"),
+            &["init", uri],
+            5,
+        );
+    }
+    assert!(server.trace().is_empty());
+    run(
+        env_keys(&mut command(&server, root.path())),
+        &["init", "s3://setup-new/archives/"],
+        3,
+    );
+    run(
+        env_keys(&mut command(&server, root.path())),
+        &["init", "s3://setup-forbidden/archives/", "--create-bucket"],
+        11,
+    );
+    assert!(server.trace().iter().all(|r| r.method != "PUT"));
+}
+
+#[test]
+fn init_checks_bucket_root_with_a_workload_role_and_closed_stdin() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let output = run(
+        command(&server, root.path()).env(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            format!("{}/role", server.url()),
+        ),
+        &["init", "s3://setup-root", "--dry-run"],
+        0,
+    );
+    assert!(output.contains("s3://setup-root/"));
+    assert!(output.contains("No changes"));
+    let trace = server.trace();
+    assert_eq!(trace[0].path, "/role");
+    assert!(trace[1..].iter().all(|r| r.principal == "ROLEKEY"));
+    assert_eq!(trace.last().unwrap().method, "HEAD");
+}

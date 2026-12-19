@@ -41,7 +41,8 @@ on a personal computer and unattended on an AWS workload.
 
 The [S3 API](../crates/gaga-app/src/s3/mod.rs) and [CLI](../README.md#reading-from-amazon-s3)
 share the range planner from step 05. The client uses the SDK for signing,
-credential caching and refresh. Only `whoami` requests the caller's ARN.
+credential caching and refresh. Both `whoami` and
+[`init`](11-onboarding.md) request the caller's ARN.
 Human operators can renew browser sessions with the AWS CLI.
 
 [Library tests](../crates/gaga-app/tests/s3.rs) cover provider injection,

@@ -96,6 +96,11 @@ sessions in isolated subprocesses or inject test clients. Keep AWS service
 endpoints, metadata endpoints and credential caches isolated from developer
 settings. Never print SDK errors, request authorization headers or tokens.
 
+Setup tests check the expected owner, region, one-key listing and exact
+confirmation before bucket creation. Simulate permission failures, changes
+between inspection and approval, cancellation and a lost response on the
+loopback service. These checks do not evaluate IAM policies.
+
 Restore tests use the same loopback fixture. Check that previews and status
 send only HEAD, an explicit request sends at most one restore POST, and
 a later process can extract with refreshed credentials. Tests cover

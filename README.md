@@ -417,6 +417,31 @@ browser. Local file commands do not initialize AWS clients.
 - Region selection starts with `--region`, followed by `AWS_REGION`,
   `AWS_DEFAULT_REGION`, the selected profile and EC2 instance metadata.
 
+### Check an S3 destination
+
+Run `gaga init` with a same-account bucket or a prefix ending in `/`.
+The default check reads the caller identity, lists at most one key and
+checks the bucket region. It needs `s3:ListBucket`. It leaves the AWS
+profile, bucket settings and local configuration unchanged.
+
+```sh
+gaga init s3://my-archive/archives/ --profile backup --region eu-west-1 --dry-run --json
+```
+
+For a new bucket, see [guided creation](docs/aws-setup.md#create-a-bucket-with-gaga).
+Only `--create-bucket` with explicit confirmation can create a bucket.
+Use `--dry-run` for a read-only preview with no prompt. Successful
+inspection does not establish upload permissions or audit bucket privacy.
+
+The [Rust setup API](crates/gaga-app/src/s3/setup.rs) exposes the same
+operations for callers with an STS-enabled `S3Client`. Inspect with
+`client.inspect_setup(&prefix, &token)`, then call
+`inspection.plan(SetupAction::UseExisting)` or
+`inspection.plan(SetupAction::CreateBucket)`. Planning is local. Present
+`plan.location()`, `plan.action()` and `plan.required_permissions()` to the
+operator. Drop the plan to cancel or call `plan.apply(&token)` once after
+approval. A create plan rechecks the identity and destination before writing.
+
 ### Find an index and extract a file
 
 These examples assume the region is configured in the profile. Supply the

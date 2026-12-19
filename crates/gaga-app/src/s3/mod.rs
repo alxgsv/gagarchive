@@ -11,6 +11,8 @@ mod restore;
 pub use restore::{
     RestoreAction, RestoreOptions, RestorePlan, RestoreState, RestoreStatus, RestoreTier,
 };
+mod setup;
+pub use setup::{SetupAction, SetupInspection, SetupLocation, SetupPlan};
 mod source;
 mod transfer;
 

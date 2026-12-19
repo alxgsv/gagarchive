@@ -34,13 +34,15 @@ one with `gaga ls`. Setup requires no source registry or catalog.
 
 ## Guided setup
 
-- [ ] Expose separate inspect, plan, and apply operations in the Application
-  API. Return account, region, prefix, storage classes, configuration changes,
+- [x] Expose separate inspect, plan, and apply operations in the
+  [Application API](../crates/gaga-app/src/s3/setup.rs).
+  Return account, region, prefix, storage classes, configuration changes,
   and required permissions as structured data. Preserve unrelated settings.
   Apply only the changes in the approved plan.
-- [ ] Build the optional `gaga init` wizard over these calls for existing
-  or new buckets. Let interactive clients present the plan and ask for
-  confirmation. An unattended caller can request a read-only check.
+- [x] Build the optional [`gaga init` wizard](../crates/gaga-cli/src/init.rs)
+  over these calls for existing or new buckets. Let interactive clients
+  present the plan and ask for confirmation. An unattended caller can
+  request a read-only check.
 
 ## Acceptance
 
@@ -50,8 +52,11 @@ and offline listing, then compares the extracted bytes with the original.
 It does not evaluate IAM policies. Separately, follow the guide from a
 clean local configuration in a private test account to validate permissions.
 
-Test the wizard with a simulated account, including denied provisioning,
-an existing bucket, and cancellation.
-The same inputs produce the same plan through the library and the wizard.
-The preview makes no changes. A routine operator can use an existing
-bucket and prefix without permission to create or configure buckets.
+[Library](../crates/gaga-app/tests/s3.rs) and
+[wizard](../crates/gaga-cli/tests/s3.rs) tests simulate an existing
+bucket, explicit creation, denied provisioning, a changed destination
+and cancellation. The same inputs produce the same plan. Previews make
+no changes. Existing same-account buckets require no administration.
+Creation uses S3 defaults in the shared namespace. In `us-east-1`, use
+[manual creation](../docs/aws-setup.md#2-choose-a-private-bucket) to avoid
+the ACL reset risk on a concurrent create.

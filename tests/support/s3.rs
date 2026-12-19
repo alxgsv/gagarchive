@@ -35,6 +35,7 @@ impl Server {
         let ready = restored.clone();
         let worker = thread::spawn(move || {
             let mut pending = false;
+            let mut setup = Setup::default();
             for incoming in listener.incoming() {
                 let mut stream = incoming.unwrap();
                 stream
@@ -86,6 +87,17 @@ impl Server {
                     }
                     (parts[0].to_owned(), parts[2].to_owned())
                 };
+                if path.starts_with("/setup-") {
+                    if method == "PUT" {
+                        assert!(!headers.contains_key("x-amz-acl"));
+                        let xml = std::str::from_utf8(&body).unwrap();
+                        assert!(xml.contains(&format!(
+                            "<LocationConstraint>{region}</LocationConstraint>"
+                        )));
+                    } else {
+                        assert_eq!(headers["x-amz-expected-bucket-owner"], "123456789012");
+                    }
+                }
                 let restore_xml = (method == "POST" && path.contains("?restore"))
                     .then(|| String::from_utf8(body).unwrap());
                 let request = Request {
@@ -103,6 +115,7 @@ impl Server {
                     &request,
                     &mut pending,
                     ready.load(std::sync::atomic::Ordering::SeqCst),
+                    &mut setup,
                 );
             }
         });
@@ -131,7 +144,19 @@ impl Drop for Server {
     }
 }
 
-fn respond(stream: &mut TcpStream, request: &Request, pending: &mut bool, ready: bool) {
+#[derive(Default)]
+struct Setup {
+    created: bool,
+    change_role: bool,
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    request: &Request,
+    pending: &mut bool,
+    ready: bool,
+    setup: &mut Setup,
+) {
     let mut reply = |status: u16, headers: &str, bytes: &[u8]| {
         let _ = write!(
             stream,
@@ -143,6 +168,60 @@ fn respond(stream: &mut TcpStream, request: &Request, pending: &mut bool, ready:
         }
     };
     let path = request.path.split('?').next().unwrap();
+    if path.starts_with("/setup-") {
+        let bucket = path.trim_matches('/');
+        return match request.method.as_str() {
+            "GET" => {
+                assert!(request.path.contains("list-type=2"));
+                assert!(request.path.contains("max-keys=1"));
+                if bucket == "setup-root" {
+                    assert!(!request.path.contains("prefix=archives"));
+                } else {
+                    assert!(request.path.contains("prefix=archives%2F"));
+                }
+                match bucket {
+                    "setup-forbidden" => {
+                        reply(403, "", b"<Error><Code>AccessDenied</Code></Error>")
+                    }
+                    "setup-ambiguous" => reply(404, "", b""),
+                    _ if setup.created || matches!(bucket, "setup-existing" | "setup-root" | "setup-wrong-region") => reply(
+                        200,
+                        "",
+                        b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                    ),
+                    _ => {
+                        setup.change_role = bucket == "setup-changed-role";
+                        setup.created = bucket == "setup-race";
+                        reply(404, "", b"<Error><Code>NoSuchBucket</Code></Error>")
+                    }
+                }
+            }
+            "HEAD" => {
+                let region = if bucket == "setup-wrong-region" {
+                    "eu-north-1"
+                } else {
+                    &request.region
+                };
+                reply(200, &format!("x-amz-bucket-region: {region}\r\n"), b"")
+            }
+            "PUT" => match bucket {
+                "setup-denied" => reply(403, "", b"<Error><Code>AccessDenied</Code></Error>"),
+                "setup-collision" => reply(
+                    409,
+                    "",
+                    b"<Error><Code>BucketAlreadyOwnedByYou</Code></Error>",
+                ),
+                "setup-lost" => (),
+                "setup-new" => {
+                    assert!(!setup.created);
+                    setup.created = true;
+                    reply(200, "", b"")
+                }
+                _ => panic!("unexpected create request"),
+            },
+            _ => panic!("unexpected setup operation"),
+        };
+    }
     if path == "/latest/api/token" {
         assert_eq!(request.method, "PUT");
         return reply(
@@ -209,6 +288,9 @@ fn respond(stream: &mut TcpStream, request: &Request, pending: &mut bool, ready:
         return reply(202, "", b"");
     }
     if request.method == "POST" {
+        if setup.change_role {
+            return reply(200,"Content-Type: text/xml\r\n",br#"<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/Other/host</Arn><Account>123456789012</Account><UserId>other</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"#);
+        }
         return reply(200,"Content-Type: text/xml\r\n",br#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/Backup/host</Arn><Account>123456789012</Account><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"#);
     }
     if request.path.contains("list-type=2") {

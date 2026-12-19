@@ -227,7 +227,8 @@ impl S3Client {
         Self { s3, sts: None }
     }
 
-    /// Only an explicit identity request calls GetCallerIdentity.
+    /// Look up the caller through STS. Setup also uses this operation to
+    /// bind a plan to the caller. Ordinary archive access skips it.
     pub fn identity(&self) -> Result<super::Identity> {
         let sts = self.sts.as_ref().ok_or_else(|| {
             Error::new(

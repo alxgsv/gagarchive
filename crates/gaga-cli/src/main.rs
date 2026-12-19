@@ -8,6 +8,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "s3")]
+mod init;
+
 #[derive(Parser)]
 #[command(
     name = "gaga",
@@ -228,6 +231,9 @@ impl TransferArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check S3 prefix access or plan creation of a new bucket.
+    #[cfg(feature = "s3")]
+    Init(init::Init),
     /// Show the effective AWS account and principal ARN using STS.
     #[cfg(feature = "s3")]
     Whoami,
@@ -559,6 +565,8 @@ fn run(cli: Cli) -> Result<()> {
         .map_err(|e| Error::new(ErrorKind::Unavailable, "install Ctrl+C handler").with_source(e))?;
     let mut out = io::stdout().lock();
     match cli.command {
+        #[cfg(feature = "s3")]
+        Command::Init(init) => init.run(&cli.aws, cli.json, &mut out, &ctx.cancellation),
         #[cfg(feature = "s3")]
         Command::Whoami => {
             let identity = cli.aws.client()?.identity()?;

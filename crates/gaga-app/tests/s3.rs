@@ -525,3 +525,164 @@ fn null_version_is_only_sent_when_explicitly_requested() -> Result<()> {
     );
     Ok(())
 }
+
+fn setup_client(origin: &fixture::Server, region: &'static str) -> S3Client {
+    let config = aws_config::SdkConfig::builder()
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region))
+        .endpoint_url(origin.url())
+        .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(2))
+        .credentials_provider(
+            aws_credential_types::provider::SharedCredentialsProvider::new(Role::default()),
+        )
+        .build();
+    S3Client::from_config(&config).unwrap()
+}
+
+#[test]
+fn setup_existing_bucket_checks_only_identity_listing_and_region() -> Result<()> {
+    let server = fixture::Server::start();
+    let client = setup_client(&server, "us-east-1");
+    let token = CancellationToken::default();
+    let prefix = "s3://setup-existing/archives/".parse()?;
+    let inspection = client.inspect_setup(&prefix, &token)?;
+    let plan = inspection.plan(SetupAction::UseExisting)?;
+    let target = plan.location();
+    assert!(target.bucket_exists && target.prefix == prefix);
+    assert_eq!(target.identity.account, "123456789012");
+    assert_eq!(target.region, "us-east-1");
+    assert_eq!(target.archive_class, ArchiveClass::DeepArchive);
+    assert_eq!(target.index_class, ArchiveClass::Standard);
+    assert_eq!(plan.required_permissions(), ["s3:ListBucket"]);
+    plan.apply(&token)?;
+    let trace = server.trace();
+    assert_eq!(
+        trace.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+        ["POST", "GET", "HEAD"]
+    );
+    assert!(
+        matches!(client.inspect_setup(&prefix, &token)?.plan(SetupAction::CreateBucket),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists)
+    );
+    assert!(server.trace().iter().all(|r| r.method != "PUT"));
+    Ok(())
+}
+
+#[test]
+fn setup_requires_explicit_creation_and_rechecks_before_one_write() -> Result<()> {
+    let server = fixture::Server::start();
+    let client = setup_client(&server, "eu-west-1");
+    let token = CancellationToken::default();
+    let prefix = "s3://setup-new/archives/".parse()?;
+    assert!(
+        matches!(client.inspect_setup(&prefix, &token)?.plan(SetupAction::UseExisting),
+        Err(e) if e.kind() == ErrorKind::NotFound)
+    );
+    let inspection = client.inspect_setup(&prefix, &token)?;
+    assert!(!inspection.location().bucket_exists);
+    let before = server.trace().len();
+    let plan = inspection.plan(SetupAction::CreateBucket)?;
+    assert_eq!(plan.action(), SetupAction::CreateBucket);
+    assert_eq!(
+        plan.required_permissions(),
+        ["s3:ListBucket", "s3:CreateBucket"]
+    );
+    assert_eq!(server.trace().len(), before);
+    assert!(server.trace().iter().all(|r| r.method != "PUT"));
+    plan.apply(&token)?;
+    let trace = server.trace();
+    let operations: Vec<_> = trace[before..].iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(operations, ["POST", "GET", "PUT"]);
+    assert!(
+        client
+            .inspect_setup(&prefix, &token)?
+            .location()
+            .bucket_exists
+    );
+    Ok(())
+}
+
+#[test]
+fn setup_never_treats_access_errors_or_ambiguous_responses_as_absence() -> Result<()> {
+    for name in ["setup-forbidden", "setup-ambiguous", "setup-wrong-region"] {
+        let server = fixture::Server::start();
+        let client = setup_client(&server, "eu-west-1");
+        let prefix = format!("s3://{name}/archives/").parse()?;
+        let error = client
+            .inspect_setup(&prefix, &CancellationToken::default())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        if name == "setup-forbidden" {
+            assert_eq!(AwsError::from_error(&error), Some(AwsError::AccessDenied));
+        }
+        assert!(server.trace().iter().all(|r| r.method != "PUT"));
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_refuses_stale_cancelled_and_unsafe_creation_plans() -> Result<()> {
+    for name in [
+        "setup-race",
+        "setup-changed-role",
+        "setup-cancel",
+        "setup-east",
+    ] {
+        let server = fixture::Server::start();
+        let region = if name == "setup-east" {
+            "us-east-1"
+        } else {
+            "eu-west-1"
+        };
+        let client = setup_client(&server, region);
+        let token = CancellationToken::default();
+        let prefix = format!("s3://{name}/archives/").parse()?;
+        let plan = client
+            .inspect_setup(&prefix, &token)?
+            .plan(SetupAction::CreateBucket);
+        if name == "setup-east" {
+            assert!(matches!(plan, Err(e) if e.kind() == ErrorKind::Unsupported));
+        } else if name == "setup-cancel" {
+            token.cancel();
+            assert_eq!(
+                plan?.apply(&token).unwrap_err().kind(),
+                ErrorKind::Cancelled
+            );
+            assert_eq!(server.trace().len(), 2);
+        } else {
+            assert_eq!(
+                plan?.apply(&token).unwrap_err().kind(),
+                ErrorKind::SourceChanged
+            );
+        }
+        assert!(server.trace().iter().all(|r| r.method != "PUT"));
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_does_not_retry_or_fall_back_after_a_failed_create() -> Result<()> {
+    for name in ["setup-denied", "setup-collision", "setup-lost"] {
+        let server = fixture::Server::start();
+        let client = setup_client(&server, "eu-west-1");
+        let token = CancellationToken::default();
+        let prefix = format!("s3://{name}/archives/").parse()?;
+        let plan = client
+            .inspect_setup(&prefix, &token)?
+            .plan(SetupAction::CreateBucket)?;
+        let error = plan.apply(&token).unwrap_err();
+        match name {
+            "setup-denied" => {
+                assert_eq!(AwsError::from_error(&error), Some(AwsError::AccessDenied))
+            }
+            "setup-collision" => assert_eq!(error.kind(), ErrorKind::AlreadyExists),
+            _ => assert_eq!(error.kind(), ErrorKind::Unavailable),
+        }
+        assert_eq!(
+            server.trace().iter().filter(|r| r.method == "PUT").count(),
+            1
+        );
+    }
+    Ok(())
+}
