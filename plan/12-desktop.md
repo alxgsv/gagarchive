@@ -23,6 +23,14 @@ return later to browse or recover a file without using the terminal.
 - [x] Bind cancellation to the active operation. Filter the in-memory
   listing synchronously and keep focus in the input during IME composition.
   Exercise the window with [GPUI regression tests](../desktop/src/tests.rs).
+- [x] Create a local archive from a folder or file through **New Archive…**
+  or by dropping a folder. Choose compression and an optional external
+  index, choose the destination in a native picker, show live entry and
+  byte progress while packing on a background task, support cancellation,
+  and open the finished archive in the browser.
+- [x] List local `PackJobs` from the shared CLI job store in a Jobs panel.
+  Show phase, running state and durable progress; pause, resume and cancel
+  jobs; refresh while workers run.
 
 See the [walkthrough](../README.md#desktop-preview) and
 [checks](../CONTRIBUTING.md#desktop-preview). The current preview keeps
@@ -32,20 +40,19 @@ deferred until after the first release.
 
 ## Remaining work
 
-- [ ] Connect S3 and job commands to the Application API. Keep credentials
-  in the native provider. Share AWS profiles and job storage with the CLI.
+- [ ] Connect S3 commands to the Application API. Keep credentials in the
+  native provider. Share AWS profiles and job storage with the CLI.
 - [ ] Accept explicit S3 URIs. If the UI needs saved
   locations, store names, paths or prefixes, regions and profile references
   separately from [cross-archive search](10-catalog.md). Resolve each
   location before starting a job and pin its destination.
-- [ ] Subscribe to typed job events. Map user actions to the same pause,
-  resume, cancel, setup, and restore methods used by headless callers.
+- [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
+  pause, resume, cancel, setup, and restore methods used by headless callers.
   Keep retries, safe extraction, and SQLite access in the libraries.
-- [ ] Support dragging in a source folder, choosing local or S3 output,
-  and reviewing storage estimates.
-- [ ] Show file counts, bytes processed, bytes confirmed, and retry state
-  separately. Offer pause, resume, and explicit cancellation. Explain when
-  source changes or expired credentials require attention.
+- [ ] Support choosing S3 output and reviewing full storage estimates before
+  creation. Local creation already warns about temporary staging space.
+- [ ] Show confirmed bytes and retry state for S3 jobs separately. Explain
+  when source changes or expired credentials require attention.
 - [ ] Preview available content and support multiple selections.
   For cold files, show the whole archive size,
   selected file size, tier and expiration. Require an explicit restore action.

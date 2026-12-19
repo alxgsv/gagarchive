@@ -6,6 +6,8 @@ gpui_kit::actions!(
     gagarchive,
     [
         OpenArchive,
+        NewArchive,
+        OpenJobs,
         FindPath,
         ToggleInspector,
         ExtractSelection,
@@ -27,7 +29,9 @@ fn binding(cx: &App, keystrokes: &str, action: impl Action + 'static) -> KeyBind
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        binding(cx, "secondary-n", NewArchive),
         binding(cx, "secondary-o", OpenArchive),
+        binding(cx, "secondary-j", OpenJobs),
         binding(cx, "secondary-f", FindPath),
         binding(cx, "secondary-i", ToggleInspector),
         binding(cx, "secondary-shift-e", ExtractSelection),
@@ -59,7 +63,9 @@ pub fn init(cx: &mut App) {
             MenuItem::action("Quit Gagarchive", Quit),
         ]),
         Menu::new("File").items([
+            MenuItem::action("New Archive…", NewArchive),
             MenuItem::action("Open…", OpenArchive),
+            MenuItem::action("Jobs…", OpenJobs),
             MenuItem::action("Extract Selection…", ExtractSelection),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
@@ -89,7 +95,7 @@ pub fn init(cx: &mut App) {
 
 impl Desktop {
     pub fn actions(&self, root: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        let idle = self.busy.is_none();
+        let idle = self.busy.is_none() && self.create_options.is_none() && self.jobs.is_none();
         root.on_action(|_: &CloseWindow, w, _| w.remove_window())
             .on_action(|_: &Minimize, w, _| w.minimize_window())
             .on_action(|_: &Zoom, w, _| w.zoom_window())
@@ -98,6 +104,8 @@ impl Desktop {
                 root.on_action(
                     cx.listener(|this, _: &OpenArchive, w, cx| this.choose(Request::Open, w, cx)),
                 )
+                .on_action(cx.listener(|this, _: &NewArchive, w, cx| this.new_archive(w, cx)))
+                .on_action(cx.listener(|this, _: &OpenJobs, window, cx| this.open_jobs(window, cx)))
             })
             .when(idle && self.browser.is_some(), |root| {
                 root.on_action(cx.listener(|this, _: &FindPath, w, cx| this.find(w, cx)))

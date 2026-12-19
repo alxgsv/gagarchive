@@ -6,19 +6,175 @@ mod menu;
 mod view;
 
 use browser::{Browser, Page, Row};
-use gaga_app::{CancellationToken, OperationContext, Pairing};
+use gaga_app::{
+    CancellationToken, Compression, OperationContext, PackJobStatus, PackJobs, PackOptions,
+    PackReport, Pairing, Progress as OperationProgress,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Clone)]
+struct CreateOptions {
+    source: PathBuf,
+    compression: Compression,
+    external_index: bool,
+    error: Option<String>,
+}
+
+impl CreateOptions {
+    fn new(source: PathBuf) -> Self {
+        Self {
+            source,
+            compression: Compression::Auto,
+            external_index: false,
+            error: None,
+        }
+    }
+}
+
+struct JobsView {
+    generation: u64,
+    refresh_seq: u64,
+    jobs: Vec<PackJobStatus>,
+    loaded: bool,
+    load_error: Option<String>,
+    action_error: Option<String>,
+    pending: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum JobAction {
+    Pause,
+    Cancel,
+}
+
+fn default_jobs_dir() -> Option<PathBuf> {
+    std::env::var_os("GAGA_JOBS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state/gaga/jobs"))
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn jobs_store(dir: Option<PathBuf>) -> gaga_app::Result<PackJobs> {
+    let root = dir.ok_or_else(|| {
+        gaga_app::Error::new(
+            gaga_app::ErrorKind::Unsupported,
+            "set GAGA_JOBS_DIR for persistent jobs",
+        )
+    })?;
+    PackJobs::new(root)
+}
+
+fn same_job(left: &PackJobStatus, right: &PackJobStatus) -> bool {
+    left.id == right.id
+        && left.phase == right.phase
+        && left.running == right.running
+        && left.pause_requested == right.pause_requested
+        && left.completed_entries == right.completed_entries
+        && left.total_entries == right.total_entries
+        && left.durable_bytes == right.durable_bytes
+        && left.destination == right.destination
+}
+
+fn same_jobs(left: &[PackJobStatus], right: &[PackJobStatus]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| same_job(left, right))
+}
+
+enum JobOutcome {
+    Completed(u64),
+    Paused,
+    Failed(String),
+}
+
+impl JobOutcome {
+    fn action_error(&self) -> Option<String> {
+        match self {
+            Self::Failed(error) => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    fn notice(self, id: &str) -> String {
+        match self {
+            Self::Completed(entries) => format!("Completed job {id} · {entries} entries."),
+            Self::Paused => "Packing paused.".into(),
+            Self::Failed(error) => error,
+        }
+    }
+}
 
 enum Request {
     Open,
     Extract { browser: Arc<Browser>, row: Row },
+    Create { options: CreateOptions },
 }
 
 enum Outcome {
     Opened(Arc<Browser>),
-    Extracted { directory: bool },
+    Extracted {
+        directory: bool,
+    },
+    Created {
+        destination: PathBuf,
+        report: PackReport,
+        browser: gaga_app::Result<Arc<Browser>>,
+    },
+}
+
+fn destination_directory(source: &Path) -> PathBuf {
+    source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn suggested_archive_name(source: &Path) -> String {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("archive");
+    format!("{name}.gga")
+}
+
+fn archive_destination(path: PathBuf) -> PathBuf {
+    let mut path: PathBuf = path.components().collect();
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gga"))
+    {
+        path.set_extension("gga");
+        return path;
+    }
+    let suffix = if path.as_os_str().as_encoded_bytes().ends_with(b".") {
+        "gga"
+    } else {
+        ".gga"
+    };
+    let mut name = path.into_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 enum Busy {
@@ -26,6 +182,8 @@ enum Busy {
     Running {
         label: &'static str,
         token: CancellationToken,
+        progress: OperationProgress,
+        show_bytes: bool,
     },
 }
 
@@ -37,6 +195,11 @@ struct Desktop {
     focus: FocusHandle,
     scroll: ScrollHandle,
     busy: Option<Busy>,
+    create_options: Option<CreateOptions>,
+    jobs: Option<JobsView>,
+    jobs_dir: Option<PathBuf>,
+    next_jobs_generation: u64,
+    resuming_jobs: BTreeMap<String, CancellationToken>,
     notice: Option<String>,
     inspector: bool,
     #[cfg(target_os = "macos")]
@@ -52,7 +215,7 @@ impl Desktop {
         .detach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search paths"));
         cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) && this.busy.is_none() {
+            if matches!(event, InputEvent::Change) && !this.is_locked() {
                 this.load_page(0, cx);
             }
         })
@@ -67,11 +230,20 @@ impl Desktop {
             focus,
             scroll: ScrollHandle::default(),
             busy: None,
+            create_options: None,
+            jobs: None,
+            jobs_dir: default_jobs_dir(),
+            next_jobs_generation: 0,
+            resuming_jobs: BTreeMap::new(),
             notice: None,
             inspector: true,
             #[cfg(target_os = "macos")]
             icons: Default::default(),
         }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.busy.is_some() || self.create_options.is_some() || self.jobs.is_some()
     }
 
     fn load_page(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -84,7 +256,7 @@ impl Desktop {
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_none() && index < self.page.rows.len() {
+        if !self.is_locked() && index < self.page.rows.len() {
             self.selected = index;
             self.scroll.scroll_to_item(index);
             self.focus.focus(window, cx);
@@ -99,14 +271,14 @@ impl Desktop {
             false if self.page.offset > 0 => self.page.previous,
             _ => return,
         };
-        if self.busy.is_none() {
+        if !self.is_locked() {
             self.load_page(offset, cx);
             self.focus.focus(window, cx);
         }
     }
 
     fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.is_locked() {
             return;
         }
         self.filter.update(cx, |input, cx| {
@@ -116,7 +288,7 @@ impl Desktop {
     }
 
     fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.is_locked() {
             return;
         }
         self.inspector = !self.inspector;
@@ -146,8 +318,108 @@ impl Desktop {
         }
     }
 
-    fn choose(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        self.busy = Some(Busy::Choosing);
+        cx.notify();
+        let source = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = source.await;
+            let _ = view.update_in(cx, |this, window, cx| match answer {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let source = paths.pop().expect("one source path");
+                    this.create_options = Some(CreateOptions::new(source));
+                    this.busy = None;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {
+                    this.busy = None;
+                    cx.notify();
+                }
+                _ => {
+                    this.busy = None;
+                    this.notice = Some("Could not select a local path. Try again.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
+            return;
+        }
+        self.create_options = None;
+        if self.browser.is_some() {
+            self.filter.update(cx, |filter, cx| {
+                filter.focus(window, cx);
+            });
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(options) = &mut self.create_options {
+            options.error = None;
+        }
+        let Some(options) = self.create_options.clone() else {
+            return;
+        };
+        self.choose_destination(options, window, cx);
+    }
+
+    fn choose_destination(
+        &mut self,
+        options: CreateOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = Some(Busy::Choosing);
+        cx.notify();
+        let directory = destination_directory(&options.source);
+        let suggested = suggested_archive_name(&options.source);
+        let choice = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = choice.await;
+            let _ = view.update_in(cx, |this, window, cx| match answer {
+                Ok(Ok(Some(path))) => {
+                    let destination = archive_destination(path);
+                    this.run(Request::Create { options }, destination, window, cx);
+                }
+                Ok(Ok(None)) => {
+                    this.busy = None;
+                    cx.notify();
+                }
+                _ => {
+                    this.busy = None;
+                    if let Some(options) = &mut this.create_options {
+                        options.error = Some("Could not select a local path. Try again.".into());
+                    } else {
+                        this.notice = Some("Could not select a local path. Try again.".into());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
             return;
         }
         self.busy = Some(Busy::Choosing);
@@ -176,14 +448,255 @@ impl Desktop {
         .detach();
     }
 
+    fn open_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        let generation = self.next_jobs_generation;
+        self.next_jobs_generation = self.next_jobs_generation.wrapping_add(1);
+        self.jobs = Some(JobsView {
+            generation,
+            refresh_seq: 0,
+            jobs: Vec::new(),
+            loaded: false,
+            load_error: None,
+            action_error: None,
+            pending: None,
+        });
+        self.focus.focus(window, cx);
+        cx.notify();
+        self.refresh_jobs(generation, cx);
+        self.watch_jobs(generation, cx);
+    }
+
+    fn close_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.jobs = None;
+        if self.browser.is_some() {
+            self.filter.update(cx, |filter, cx| {
+                filter.focus(window, cx);
+            });
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_jobs(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.jobs else {
+            return;
+        };
+        if panel.generation != generation {
+            return;
+        }
+        panel.refresh_seq = panel.refresh_seq.wrapping_add(1);
+        let refresh_seq = panel.refresh_seq;
+        let dir = self.jobs_dir.clone();
+        let task = cx.background_spawn(async move { jobs_store(dir)?.list() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(panel) = &mut this.jobs else {
+                    return;
+                };
+                if panel.generation != generation || panel.refresh_seq != refresh_seq {
+                    return;
+                }
+                match result {
+                    Ok(jobs) => {
+                        let changed = !panel.loaded
+                            || panel.load_error.is_some()
+                            || !same_jobs(&panel.jobs, &jobs);
+                        panel.jobs = jobs;
+                        panel.load_error = None;
+                        panel.loaded = true;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        let message = errors::explain(error);
+                        let changed =
+                            !panel.loaded || panel.load_error.as_deref() != Some(&message);
+                        panel.load_error = Some(message);
+                        panel.loaded = true;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn watch_jobs(&self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            if cx.is_test() {
+                return;
+            }
+            while let Some(active) = view
+                .update(cx, |this, _| {
+                    if this
+                        .jobs
+                        .as_ref()
+                        .is_none_or(|panel| panel.generation != generation)
+                        || this.jobs_dir.is_none()
+                    {
+                        return None;
+                    }
+                    let running = this
+                        .jobs
+                        .as_ref()
+                        .is_some_and(|panel| panel.jobs.iter().any(|job| job.running));
+                    Some(running || !this.resuming_jobs.is_empty())
+                })
+                .ok()
+                .flatten()
+            {
+                let delay = if active { 250 } else { 1000 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let keep = view
+                    .update(cx, |this, cx| {
+                        if this
+                            .jobs
+                            .as_ref()
+                            .is_none_or(|panel| panel.generation != generation)
+                            || this.jobs_dir.is_none()
+                        {
+                            return false;
+                        }
+                        this.refresh_jobs(generation, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn job_action(&mut self, id: String, action: JobAction, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.jobs else {
+            return;
+        };
+        if panel.pending.is_some() {
+            return;
+        }
+        let generation = panel.generation;
+        panel.pending = Some(id.clone());
+        panel.action_error = None;
+        cx.notify();
+        let dir = self.jobs_dir.clone();
+        let task = cx.background_spawn(async move {
+            let store = jobs_store(dir)?;
+            match action {
+                JobAction::Pause => store.pause(&id),
+                JobAction::Cancel => store.cancel(&id),
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                let failure = match result {
+                    Ok(()) => None,
+                    Err(error) => Some(errors::explain(error)),
+                };
+                if let Some(panel) = &mut this.jobs {
+                    if panel.generation != generation {
+                        return;
+                    }
+                    panel.pending = None;
+                    if let Some(error) = failure {
+                        panel.action_error = Some(error);
+                    }
+                    let generation = panel.generation;
+                    cx.notify();
+                    this.refresh_jobs(generation, cx);
+                } else if let Some(error) = failure {
+                    this.notice = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn resume_job(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.jobs else {
+            return;
+        };
+        if panel.pending.is_some() || self.resuming_jobs.contains_key(&id) {
+            return;
+        }
+        panel.action_error = None;
+        let token = CancellationToken::default();
+        self.resuming_jobs.insert(id.clone(), token.clone());
+        cx.notify();
+        let dir = self.jobs_dir.clone();
+        let task_id = id.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let store = jobs_store(dir)?;
+                    let mut ignore = |_| {};
+                    let mut ctx = OperationContext {
+                        cancellation: token,
+                        on_progress: &mut ignore,
+                    };
+                    store.resume(&task_id, &mut ctx)
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.resuming_jobs.remove(&id);
+                let outcome = match result {
+                    Ok(report) => JobOutcome::Completed(report.entries),
+                    Err(error) if error.operation() == "packing paused" => JobOutcome::Paused,
+                    Err(error) => JobOutcome::Failed(errors::explain(error)),
+                };
+                if this.jobs.is_some() {
+                    if let Some(panel) = &mut this.jobs
+                        && let Some(error) = outcome.action_error()
+                    {
+                        panel.action_error = Some(error);
+                    }
+                    let generation = this.jobs.as_ref().map(|panel| panel.generation);
+                    if let Some(generation) = generation {
+                        cx.notify();
+                        this.refresh_jobs(generation, cx);
+                    }
+                } else {
+                    this.notice = Some(outcome.notice(&id));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.is_locked() {
             return;
         }
         if let [path] = paths.paths() {
-            self.run(Request::Open, path.clone(), window, cx);
+            let path: PathBuf = path.components().collect();
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    self.create_options = Some(CreateOptions::new(path));
+                    self.focus.focus(window, cx);
+                    cx.notify();
+                }
+                Ok(meta) if !meta.is_file() => {
+                    self.notice = Some("Links and special files are not supported.".into());
+                    cx.notify();
+                }
+                _ => self.run(Request::Open, path, window, cx),
+            }
         } else {
-            self.notice = Some("Drop one archive or index.".into());
+            self.notice = Some("Drop one archive, index, or folder.".into());
             cx.notify();
         }
     }
@@ -197,18 +710,30 @@ impl Desktop {
     ) {
         let token = CancellationToken::default();
         self.notice = None;
+        self.create_options = None;
+        let progress = Arc::new(Mutex::new(OperationProgress::default()));
+        let done = Arc::new(AtomicBool::new(false));
         self.busy = Some(Busy::Running {
             label: match request {
                 Request::Open => "Reading index…",
                 Request::Extract { .. } => "Extracting…",
+                Request::Create { .. } => "Creating archive…",
             },
             token: token.clone(),
+            progress: OperationProgress::default(),
+            show_bytes: !matches!(&request, Request::Open),
         });
         cx.notify();
+        let progress_reporter = Arc::clone(&progress);
         let task = cx.background_spawn(async move {
+            let mut report = move |value: OperationProgress| {
+                if let Ok(mut stored) = progress_reporter.lock() {
+                    *stored = value;
+                }
+            };
             let ctx = &mut OperationContext {
                 cancellation: token,
-                on_progress: &mut |_| {},
+                on_progress: &mut report,
             };
             match request {
                 Request::Open => Browser::open(path, ctx).map(|b| Outcome::Opened(Arc::new(b))),
@@ -219,10 +744,63 @@ impl Desktop {
                             directory: row.directory,
                         })
                 }
+                Request::Create { options } => {
+                    let CreateOptions {
+                        source,
+                        compression,
+                        external_index,
+                        error: _,
+                    } = options;
+                    let mut options = PackOptions::new(source, &path);
+                    options.compression = compression;
+                    options.create_external_index = external_index;
+                    let open_token = ctx.cancellation.clone();
+                    let report = gaga_app::pack(&options, ctx)?;
+                    let mut ignore = |_| {};
+                    let mut open_ctx = OperationContext {
+                        cancellation: open_token,
+                        on_progress: &mut ignore,
+                    };
+                    let browser = Browser::open(path.clone(), &mut open_ctx).map(Arc::new);
+                    Ok(Outcome::Created {
+                        destination: path,
+                        report,
+                        browser,
+                    })
+                }
             }
         });
+        let poll_progress = Arc::clone(&progress);
+        let poll_done = Arc::clone(&done);
+        cx.spawn_in(window, async move |view, cx| {
+            if cx.is_test() {
+                return;
+            }
+            loop {
+                if poll_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if poll_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let latest = poll_progress.lock().map(|value| *value).unwrap_or_default();
+                let _ = view.update_in(cx, |this, _, cx| {
+                    if let Some(Busy::Running { progress, .. }) = &mut this.busy
+                        && *progress != latest
+                    {
+                        *progress = latest;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
+            done.store(true, Ordering::Relaxed);
             let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match result {
@@ -247,6 +825,49 @@ impl Desktop {
                             .into(),
                         );
                     }
+                    Ok(Outcome::Created {
+                        destination,
+                        report,
+                        browser,
+                    }) => {
+                        let name = destination
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        let noun = if report.entries == 1 { "item" } else { "items" };
+                        let mut notice = format!(
+                            "Created {name} · {} {noun} · {}.",
+                            report.entries,
+                            view::bytes(report.archive_size)
+                        );
+                        match browser {
+                            Ok(browser) => {
+                                window.set_window_title(&browser.name);
+                                this.browser = Some(browser);
+                                #[cfg(target_os = "macos")]
+                                this.icons.get_mut().clear(cx);
+                                this.filter.update(cx, |filter, cx| {
+                                    filter.set_value("", window, cx);
+                                    filter.focus(window, cx);
+                                });
+                                this.load_page(0, cx);
+                            }
+                            Err(error) => {
+                                notice.push_str(&format!(
+                                    " Could not open it: {}",
+                                    errors::explain(error)
+                                ));
+                                if this.browser.is_some() {
+                                    this.filter.update(cx, |filter, cx| {
+                                        filter.focus(window, cx);
+                                    });
+                                } else {
+                                    this.focus.focus(window, cx);
+                                }
+                            }
+                        }
+                        this.notice = Some(notice);
+                    }
                     Err(error) => {
                         this.notice = Some(errors::explain(error));
                     }
@@ -268,6 +889,27 @@ impl Desktop {
             }
             window.prevent_default();
             cx.stop_propagation();
+            return;
+        }
+        if self.jobs.is_some() {
+            if !key.modifiers.modified() && key.key == "escape" {
+                self.close_jobs(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.create_options.is_some() {
+            let plain = !key.modifiers.modified();
+            if plain && key.key == "escape" {
+                self.cancel_creation(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            } else if plain && key.key == "enter" {
+                self.start_creation(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
         }
         let filter = self.filter.read(cx);
@@ -297,6 +939,9 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         if let Some(Busy::Running { token, .. }) = &self.busy {
+            token.cancel();
+        }
+        for token in self.resuming_jobs.values() {
             token.cancel();
         }
     }

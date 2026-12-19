@@ -1,12 +1,15 @@
 //! Drive the same GPUI view, key handlers and path prompts as the native app.
-use super::{Busy, Desktop, Request};
+use super::{Busy, CreateOptions, Desktop, Request};
+use gaga_app::{Compression, JobPhase, OperationContext, PackJobs, PackOptions, Pairing};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, ElementInputHandler, Entity, ExternalPaths,
     FileDropEvent, Focusable, InputHandler, PlatformInput, TestAppContext, Window, point, px, size,
 };
 use gpui_kit::{base::Root, test::TestWindowExt};
-use std::fs;
-use std::path::PathBuf;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn vector(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -360,6 +363,555 @@ fn filter_changes_are_ignored_while_an_operation_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn new_archive_packs_a_folder_and_opens_the_result(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("created.gga");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.directories && !options.multiple);
+        Some(vec![source.clone()])
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        assert_eq!(
+            ui.view
+                .read(cx)
+                .create_options
+                .as_ref()
+                .unwrap()
+                .compression,
+            Compression::Auto
+        );
+        w.click("create-destination", cx);
+    });
+    let expected = destination.clone();
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, root.path());
+        Some(expected)
+    });
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "created.gga");
+        assert_eq!(view.page.rows[0].path, "note.txt");
+        assert!(view.notice.as_ref().unwrap().contains("Created"));
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+    });
+}
+
+#[gpui_kit::test]
+fn dropping_a_folder_creates_an_archive_with_a_gga_extension(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("created");
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, source);
+    ui.update(cx, |w, cx| w.click("create-destination", cx));
+    let expected = destination.clone();
+    cx.simulate_new_path_selection(|_| Some(expected));
+    cx.run_until_parked();
+    assert!(root.path().join("created.gga").is_file());
+    ui.update(cx, |_, cx| {
+        assert_eq!(
+            ui.view.read(cx).browser.as_ref().unwrap().name,
+            "created.gga"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn creation_options_apply_compression_and_external_index(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("packed.gga");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.click("compression-store", cx);
+        w.click("external-index", cx);
+        let options = ui.view.read(cx).create_options.clone().unwrap();
+        assert_eq!(options.compression, Compression::Store);
+        assert!(options.external_index);
+        w.click("create-destination", cx);
+    });
+    cx.simulate_new_path_selection(|_| Some(destination.clone()));
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    assert!(root.path().join("packed.ggi").is_file());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(
+            view.browser.as_ref().unwrap().report.pairing,
+            Pairing::Matched
+        );
+        assert!(!view.page.rows[0].compressed);
+    });
+}
+
+#[gpui_kit::test]
+fn zstandard_option_compresses_entries(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived archived archived").unwrap();
+    let destination = root.path().join("compressed.gga");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.click("compression-zstd", cx);
+        assert_eq!(
+            ui.view
+                .read(cx)
+                .create_options
+                .as_ref()
+                .unwrap()
+                .compression,
+            Compression::Zstandard
+        );
+        w.click("create-destination", cx);
+    });
+    cx.simulate_new_path_selection(|_| Some(destination.clone()));
+    cx.run_until_parked();
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(view.page.rows[0].compressed);
+    });
+}
+
+#[gpui_kit::test]
+fn cancelling_archive_pickers_preserves_the_open_archive(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let ui = Fixture::new(cx);
+    ui.open(cx, "unicode.gga");
+    ui.update(cx, |w, cx| w.input("caf", cx));
+    ui.update(cx, |w, cx| {
+        w.press("down", cx);
+        w.press("down", cx);
+        assert_eq!(ui.view.read(cx).selected, 1);
+        w.press("cmd-n", cx);
+    });
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "unicode.gga");
+        assert_eq!(view.page.total, 2);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        assert!(view.focus.is_focused(w));
+    });
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        assert!(ui.view.read(cx).create_options.is_some());
+        w.click("create-destination", cx);
+    });
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(view.create_options.is_some());
+        assert_eq!(view.browser.as_ref().unwrap().name, "unicode.gga");
+        assert_eq!(view.page.total, 2);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        w.click("create-cancel", cx);
+    });
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(view.create_options.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "unicode.gga");
+        assert_eq!(view.page.total, 2);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+    });
+}
+
+#[gpui_kit::test]
+fn new_archive_can_pack_a_single_file(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("report.txt");
+    fs::write(&source, "report").unwrap();
+    let destination = root.path().join("report.gga");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.directories);
+        Some(vec![source.clone()])
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| w.click("create-destination", cx));
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, root.path());
+        Some(destination.clone())
+    });
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "report.gga");
+        assert_eq!(view.page.rows.len(), 1);
+        assert_eq!(view.page.rows[0].path, "report.txt");
+        let notice = view.notice.as_ref().unwrap();
+        assert!(notice.contains("Created report.gga"));
+        assert!(notice.contains("1 item ·"));
+    });
+}
+
+#[gpui_kit::test]
+fn existing_destination_is_not_overwritten(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let existing = root.path().join("created.gga");
+    fs::write(&existing, b"keep").unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| w.click("create-destination", cx));
+    cx.simulate_new_path_selection(|_| Some(root.path().join("created")));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&existing).unwrap(), b"keep");
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(
+            view.notice
+                .as_ref()
+                .unwrap()
+                .contains("will not be overwritten")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn failed_open_after_creation_keeps_the_previous_view(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("report.txt");
+    fs::write(&source, "report").unwrap();
+    let destination = root.path().join("report.gga");
+    fs::copy(vector("unicode.ggi"), root.path().join("report.ggi")).unwrap();
+    let ui = Fixture::new(cx);
+    ui.open(cx, "unicode.gga");
+    ui.update(cx, |w, cx| w.input("caf", cx));
+    ui.update(cx, |w, cx| {
+        w.press("down", cx);
+        w.press("down", cx);
+        assert_eq!(ui.view.read(cx).selected, 1);
+        w.press("cmd-n", cx);
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| w.click("create-destination", cx));
+    cx.simulate_new_path_selection(|_| Some(destination.clone()));
+    cx.run_until_parked();
+    assert!(destination.is_file());
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert_eq!(view.browser.as_ref().unwrap().name, "unicode.gga");
+        assert_eq!(view.page.total, 2);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+        let notice = view.notice.as_ref().unwrap();
+        assert!(notice.contains("Created report.gga"));
+        assert!(notice.contains("Could not open it:"));
+    });
+}
+
+#[gpui_kit::test]
+fn cancelling_archive_creation_leaves_no_output(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.path().join("cancelled.gga");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            view.run(
+                Request::Create {
+                    options: CreateOptions::new(source.clone()),
+                },
+                destination.clone(),
+                w,
+                cx,
+            );
+            assert!(matches!(view.busy, Some(Busy::Running { .. })));
+        });
+        w.press("escape", cx);
+    });
+    assert!(!destination.exists());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(!destination.exists());
+        assert!(view.notice.as_ref().unwrap().contains("cancelled"));
+    });
+}
+
+fn seed_pack_job(root: &Path) -> (PackJobs, String, PathBuf) {
+    let jobs_dir = root.join("jobs");
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let destination = root.join("job.gga");
+    let store = PackJobs::new(&jobs_dir).unwrap();
+    let mut ignore = |_| {};
+    let ctx = &mut OperationContext::new(&mut ignore);
+    let id = store
+        .create_pack(&PackOptions::new(&source, &destination), ctx)
+        .unwrap();
+    (store, id, destination)
+}
+
+fn open_jobs_panel(ui: &Fixture, cx: &mut TestAppContext, jobs_dir: &Path) {
+    let jobs_dir = jobs_dir.to_path_buf();
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| view.jobs_dir = Some(jobs_dir));
+    });
+    ui.update(cx, |w, cx| w.press("cmd-j", cx));
+}
+
+#[gpui_kit::test]
+fn jobs_panel_resumes_and_completes_a_local_pack_job(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (store, id, destination) = seed_pack_job(root.path());
+    let ui = Fixture::new(cx);
+    open_jobs_panel(&ui, cx, &root.path().join("jobs"));
+    ui.update(cx, |w, cx| {
+        {
+            let view = ui.view.read(cx);
+            let panel = view.jobs.as_ref().unwrap();
+            assert!(panel.loaded);
+            assert_eq!(panel.jobs.len(), 1);
+            assert_eq!(panel.jobs[0].id, id);
+            assert_eq!(panel.jobs[0].phase, JobPhase::Writing);
+            assert!(!panel.jobs[0].running);
+            assert!(panel.load_error.is_none());
+            assert!(panel.action_error.is_none());
+        }
+        w.click(format!("job-resume-{id}"), cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.jobs.as_ref().unwrap();
+        assert!(view.resuming_jobs.is_empty());
+        assert_eq!(panel.jobs[0].phase, JobPhase::Completed);
+        assert!(panel.load_error.is_none());
+        assert!(panel.action_error.is_none());
+    });
+    assert!(destination.is_file());
+    assert_eq!(store.status(&id).unwrap().phase, JobPhase::Completed);
+}
+
+#[gpui_kit::test]
+fn jobs_panel_cancels_an_idle_job(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (store, id, destination) = seed_pack_job(root.path());
+    let ui = Fixture::new(cx);
+    open_jobs_panel(&ui, cx, &root.path().join("jobs"));
+    ui.update(cx, |w, cx| {
+        w.click(format!("job-cancel-{id}"), cx);
+    });
+    cx.run_until_parked();
+    assert!(!destination.exists());
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.jobs.as_ref().unwrap();
+        assert!(panel.pending.is_none());
+        assert_eq!(panel.jobs[0].phase, JobPhase::Cancelled);
+        assert!(panel.load_error.is_none());
+        assert!(panel.action_error.is_none());
+    });
+    assert_eq!(store.status(&id).unwrap().phase, JobPhase::Cancelled);
+}
+
+#[gpui_kit::test]
+fn jobs_panel_pauses_a_running_job(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (store, id, _) = seed_pack_job(root.path());
+    let lock_path = root
+        .path()
+        .join("jobs")
+        .join(format!(".gaga-pack-{id}"))
+        .join("worker.lock");
+    let worker = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    worker.try_lock().unwrap();
+    let ui = Fixture::new(cx);
+    open_jobs_panel(&ui, cx, &root.path().join("jobs"));
+    ui.update(cx, |w, cx| {
+        assert!(ui.view.read(cx).jobs.as_ref().unwrap().jobs[0].running);
+        w.click(format!("job-pause-{id}"), cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.jobs.as_ref().unwrap();
+        assert!(panel.pending.is_none());
+        assert!(panel.jobs[0].running);
+        assert!(panel.jobs[0].pause_requested);
+        assert!(panel.load_error.is_none());
+        assert!(panel.action_error.is_none());
+    });
+    assert!(store.status(&id).unwrap().pause_requested);
+    drop(worker);
+}
+
+#[gpui_kit::test]
+fn jobs_panel_keeps_action_errors_after_refresh(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (store, id, destination) = seed_pack_job(root.path());
+    fs::write(&destination, b"keep").unwrap();
+    let ui = Fixture::new(cx);
+    open_jobs_panel(&ui, cx, &root.path().join("jobs"));
+    ui.update(cx, |w, cx| {
+        w.click(format!("job-resume-{id}"), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fs::read(&destination).unwrap(), b"keep");
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.jobs.as_ref().unwrap();
+        assert!(view.resuming_jobs.is_empty());
+        assert_eq!(panel.jobs[0].phase, JobPhase::Writing);
+        assert!(
+            panel
+                .action_error
+                .as_ref()
+                .unwrap()
+                .contains("will not be overwritten")
+        );
+        assert!(panel.load_error.is_none());
+    });
+    assert_eq!(store.status(&id).unwrap().phase, JobPhase::Writing);
+}
+
+#[gpui_kit::test]
+fn jobs_panel_reports_a_missing_store(cx: &mut TestAppContext) {
+    let ui = Fixture::new(cx);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| view.jobs_dir = None);
+    });
+    ui.update(cx, |w, cx| w.press("cmd-j", cx));
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.jobs.as_ref().unwrap();
+        assert!(panel.loaded);
+        assert!(panel.jobs.is_empty());
+        assert!(panel.load_error.as_ref().unwrap().contains("GAGA_JOBS_DIR"));
+        assert!(panel.action_error.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn modal_panels_lock_the_filter_and_escape_restores_it(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let ui = Fixture::new(cx);
+    ui.open(cx, "unicode.gga");
+    ui.update(cx, |w, cx| w.input("caf", cx));
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.create_options.is_some());
+        assert!(!view.filter.read(cx).is_editable());
+        assert!(view.focus.is_focused(w));
+        w.press("escape", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.create_options.is_none());
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        assert!(view.filter.read(cx).is_editable());
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+    });
+    let jobs = root.path().join("jobs");
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| view.jobs_dir = Some(jobs));
+    });
+    ui.update(cx, |w, cx| w.press("cmd-j", cx));
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.jobs.is_some());
+        assert!(!view.filter.read(cx).is_editable());
+        assert!(view.focus.is_focused(w));
+        w.press("escape", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.jobs.is_none());
+        assert_eq!(view.filter.read(cx).value().as_ref(), "caf");
+        assert!(view.filter.read(cx).is_editable());
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+    });
+}
+
+#[test]
+fn job_controls_refuse_cancel_after_cleanup_starts() {
+    use super::view::job_controls;
+    let mut job = gaga_app::PackJobStatus {
+        id: "p-0123456789abcdefghij".into(),
+        phase: JobPhase::Cleanup,
+        running: false,
+        pause_requested: false,
+        completed_entries: 1,
+        total_entries: 1,
+        durable_bytes: 32,
+        destination: PathBuf::from("/tmp/archive.gga"),
+    };
+    let (can_pause, can_resume, can_cancel) = job_controls(&job, false, false);
+    assert!(!can_pause);
+    assert!(can_resume);
+    assert!(!can_cancel);
+    job.phase = JobPhase::Writing;
+    job.running = true;
+    assert!(job_controls(&job, false, false).0);
+    job.pause_requested = true;
+    assert!(!job_controls(&job, false, false).0);
+}
+
+#[gpui_kit::test]
 fn modified_navigation_does_not_select_or_extract(cx: &mut TestAppContext) {
     let ui = Fixture::new(cx);
     ui.open(cx, "unicode.gga");
@@ -376,6 +928,48 @@ fn modified_navigation_does_not_select_or_extract(cx: &mut TestAppContext) {
         w.press("cmd-enter", cx);
     });
     assert!(!cx.did_prompt_for_paths());
+}
+
+#[test]
+fn archive_path_helpers_normalize_destination_and_directory() {
+    use super::{archive_destination, destination_directory, suggested_archive_name};
+    use std::path::Path;
+    assert_eq!(
+        suggested_archive_name(Path::new("/tmp/photos")),
+        "photos.gga"
+    );
+    assert_eq!(
+        archive_destination(PathBuf::from("/tmp/backup")),
+        PathBuf::from("/tmp/backup.gga")
+    );
+    assert_eq!(
+        archive_destination(PathBuf::from("/tmp/backup.GGA")),
+        PathBuf::from("/tmp/backup.gga")
+    );
+    assert_eq!(
+        archive_destination(PathBuf::from("/tmp/backup.")),
+        PathBuf::from("/tmp/backup.gga")
+    );
+    assert_eq!(
+        archive_destination(PathBuf::from("/tmp/backup.gga")),
+        PathBuf::from("/tmp/backup.gga")
+    );
+    assert_eq!(
+        archive_destination(PathBuf::from("/tmp/folder/")),
+        PathBuf::from("/tmp/folder.gga")
+    );
+    assert_eq!(
+        destination_directory(Path::new("/tmp/photos")),
+        PathBuf::from("/tmp")
+    );
+    assert_eq!(
+        destination_directory(Path::new("photos")),
+        std::env::current_dir().unwrap()
+    );
+    assert_eq!(
+        destination_directory(Path::new("/")),
+        std::env::current_dir().unwrap()
+    );
 }
 
 #[gpui_kit::test]

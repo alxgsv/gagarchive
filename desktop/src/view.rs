@@ -1,4 +1,5 @@
-use super::{Busy, Desktop, Pairing, Request, Row};
+use super::{Busy, Compression, Desktop, JobAction, JobsView, Pairing, Request, Row};
+use gaga_app::{JobPhase, PackJobStatus};
 use gpui_kit::{
     assets::IconName,
     base::Selectable as _,
@@ -63,7 +64,31 @@ pub fn set_appearance(appearance: WindowAppearance, cx: &mut App) {
     });
 }
 
-fn bytes(value: u64) -> String {
+pub(super) fn job_controls(
+    job: &PackJobStatus,
+    resuming: bool,
+    pending: bool,
+) -> (bool, bool, bool) {
+    let can_pause =
+        job.running && job.phase == JobPhase::Writing && !job.pause_requested && !pending;
+    let can_resume = !job.running
+        && !resuming
+        && !pending
+        && matches!(
+            job.phase,
+            JobPhase::Writing | JobPhase::Publishing | JobPhase::Cleanup
+        );
+    let can_cancel = !job.running
+        && !resuming
+        && !pending
+        && matches!(
+            job.phase,
+            JobPhase::Writing | JobPhase::Publishing | JobPhase::Cancelling
+        );
+    (can_pause, can_resume, can_cancel)
+}
+
+pub(super) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
         if size < 1024. {
@@ -105,8 +130,461 @@ impl Desktop {
 
     fn open_button(&self, cx: &Context<Self>) -> Button {
         Button::new("open")
-            .disabled(self.busy.is_some())
+            .disabled(self.is_locked())
             .on_click(cx.listener(|this, _, window, cx| this.choose(Request::Open, window, cx)))
+    }
+
+    fn new_archive_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("new-archive")
+            .disabled(self.is_locked())
+            .on_click(cx.listener(|this, _, window, cx| this.new_archive(window, cx)))
+    }
+
+    fn jobs_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("jobs")
+            .disabled(self.is_locked())
+            .on_click(cx.listener(|this, _, window, cx| this.open_jobs(window, cx)))
+    }
+
+    fn compression_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: Compression,
+        cx: &Context<Self>,
+    ) -> Button {
+        let selected = self
+            .create_options
+            .as_ref()
+            .is_some_and(|options| options.compression == value);
+        Button::new(id)
+            .secondary()
+            .small()
+            .rounded(px(6.))
+            .selected(selected)
+            .disabled(self.busy.is_some())
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(options) = &mut this.create_options {
+                    options.compression = value;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn creation_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(options) = &self.create_options else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let busy = self.busy.is_some();
+        let source_name = options
+            .source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("selection");
+        let source_path = options.source.to_string_lossy().into_owned();
+        let compression_hint = match options.compression {
+            Compression::Auto => "Samples files and compresses only when it saves space.",
+            Compression::Store => "Stores files without compression.",
+            Compression::Zstandard => "Always compresses with Zstandard.",
+        };
+        let index_hint = if options.external_index {
+            "Creates a sibling .ggi index for browsing the archive while offline."
+        } else {
+            "The archive stores an embedded index only."
+        };
+        v_flex()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(black().opacity(0.15))
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(380.))
+                    .p_5()
+                    .gap_4()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("New Archive"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(format!("Source: {source_name}")),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(source_path),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Compression"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(self.compression_button(
+                                        "compression-auto",
+                                        "Auto",
+                                        Compression::Auto,
+                                        cx,
+                                    ))
+                                    .child(self.compression_button(
+                                        "compression-store",
+                                        "Store",
+                                        Compression::Store,
+                                        cx,
+                                    ))
+                                    .child(self.compression_button(
+                                        "compression-zstd",
+                                        "Zstandard",
+                                        Compression::Zstandard,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(compression_hint),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("external-index")
+                                    .secondary()
+                                    .small()
+                                    .rounded(px(6.))
+                                    .selected(options.external_index)
+                                    .disabled(busy)
+                                    .label(if options.external_index {
+                                        "External .ggi index: on"
+                                    } else {
+                                        "External .ggi index: off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(options) = &mut this.create_options {
+                                            options.external_index = !options.external_index;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(index_hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Packing uses temporary space next to the destination. \
+                                 Keep room for a staging copy.",
+                            ),
+                    )
+                    .when_some(options.error.as_ref(), |panel, error| {
+                        panel.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.danger)
+                                .child(error.clone()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("create-cancel")
+                                    .small()
+                                    .label("Cancel")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_creation(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("create-destination")
+                                    .primary()
+                                    .small()
+                                    .rounded(px(7.))
+                                    .label("Choose Destination…")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_creation(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn job_row(&self, job: &PackJobStatus, panel: &JobsView, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let name = job
+            .destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let path = job.destination.to_string_lossy().into_owned();
+        let phase = job.phase.as_str();
+        let resuming = self.resuming_jobs.contains_key(&job.id);
+        let status = if resuming && !job.running {
+            "starting"
+        } else if job.running {
+            "running"
+        } else if job.pause_requested && job.phase == JobPhase::Writing {
+            "paused"
+        } else {
+            "idle"
+        };
+        let noun = if job.total_entries == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        let progress = format!(
+            "{}/{} {noun} · {}",
+            job.completed_entries,
+            job.total_entries,
+            bytes(job.durable_bytes)
+        );
+        let (can_pause, can_resume, can_cancel) =
+            job_controls(job, resuming, panel.pending.is_some());
+        let pause_id = job.id.clone();
+        let resume_id = job.id.clone();
+        let cancel_id = job.id.clone();
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(path),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{phase} · {status}")),
+                    ),
+            )
+            .child(div().text_size(px(12.)).child(progress))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(format!("job-pause-{}", job.id))
+                            .small()
+                            .label(if job.running && job.pause_requested {
+                                "Pausing…"
+                            } else {
+                                "Pause"
+                            })
+                            .disabled(!can_pause)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.job_action(pause_id.clone(), JobAction::Pause, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("job-resume-{}", job.id))
+                            .small()
+                            .label("Resume")
+                            .disabled(!can_resume)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_job(resume_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("job-cancel-{}", job.id))
+                            .danger()
+                            .small()
+                            .label("Cancel")
+                            .disabled(!can_cancel)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.job_action(cancel_id.clone(), JobAction::Cancel, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn jobs_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(panel) = &self.jobs else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let mut list = v_flex()
+            .id("jobs-list")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .gap_2()
+            .pr_1();
+        for error in [panel.action_error.as_ref(), panel.load_error.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.danger)
+                    .child(error.clone()),
+            );
+        }
+        if panel.jobs.is_empty() {
+            if panel.load_error.is_none() && panel.action_error.is_none() {
+                list = list.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(if panel.loaded {
+                            "No local packing jobs."
+                        } else {
+                            "Loading jobs…"
+                        }),
+                );
+            }
+        } else {
+            for job in &panel.jobs {
+                list = list.child(self.job_row(job, panel, cx));
+            }
+        }
+        v_flex()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(black().opacity(0.15))
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(620.))
+                    .max_h(px(540.))
+                    .p_5()
+                    .gap_4()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Jobs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                "Local resumable packing jobs in the shared CLI job store.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("jobs-refresh")
+                                            .small()
+                                            .label("Refresh")
+                                            .disabled(panel.pending.is_some())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let generation =
+                                                    if let Some(panel) = &mut this.jobs {
+                                                        panel.action_error = None;
+                                                        Some(panel.generation)
+                                                    } else {
+                                                        None
+                                                    };
+                                                if let Some(generation) = generation {
+                                                    cx.notify();
+                                                    this.refresh_jobs(generation, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("jobs-close")
+                                            .small()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_jobs(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(list)
+                    .when(panel.pending.is_some(), |card| {
+                        card.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child("Updating job…"),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -165,10 +643,22 @@ impl Desktop {
             h_flex()
                 .gap_2()
                 .child(
+                    self.new_archive_button(cx)
+                        .ghost()
+                        .icon(IconName::Archive)
+                        .tooltip("New Archive…"),
+                )
+                .child(
                     self.open_button(cx)
                         .ghost()
                         .icon(IconName::FolderOpen)
                         .tooltip("Open…"),
+                )
+                .child(
+                    self.jobs_button(cx)
+                        .ghost()
+                        .icon(IconName::ListTodo)
+                        .tooltip("Jobs…"),
                 )
                 .child(
                     Button::new("toggle-inspector")
@@ -180,7 +670,7 @@ impl Desktop {
                         } else {
                             "Show Inspector"
                         })
-                        .disabled(self.busy.is_some())
+                        .disabled(self.is_locked())
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))),
                 )
                 .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
@@ -192,7 +682,7 @@ impl Desktop {
                             .small()
                             .h(px(27.))
                             .cleanable(true)
-                            .disabled(self.busy.is_some())
+                            .disabled(self.is_locked())
                             .prefix(
                                 Icon::new(IconName::Search)
                                     .small()
@@ -222,16 +712,38 @@ impl Desktop {
                     .mt_1()
                     .mb_5()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Drop a .gga archive or a .ggi index here."),
+                    .child("Drop an archive, index, or folder here."),
             )
             .child(
-                self.open_button(cx)
-                    .primary()
-                    .small()
-                    .rounded(px(7.))
-                    .w(px(146.))
-                    .h(px(28.))
-                    .label("Open File…"),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        self.open_button(cx)
+                            .primary()
+                            .small()
+                            .rounded(px(7.))
+                            .w(px(146.))
+                            .h(px(28.))
+                            .label("Open File…"),
+                    )
+                    .child(
+                        self.new_archive_button(cx)
+                            .secondary()
+                            .small()
+                            .rounded(px(7.))
+                            .w(px(146.))
+                            .h(px(28.))
+                            .label("New Archive…"),
+                    )
+                    .child(
+                        self.jobs_button(cx)
+                            .secondary()
+                            .small()
+                            .rounded(px(7.))
+                            .w(px(146.))
+                            .h(px(28.))
+                            .label("Jobs…"),
+                    ),
             )
     }
 
@@ -363,7 +875,7 @@ impl Desktop {
                         .small()
                         .icon(IconName::ChevronLeft)
                         .tooltip("Previous Page")
-                        .disabled(self.busy.is_some() || page.offset == 0)
+                        .disabled(self.is_locked() || page.offset == 0)
                         .on_click(cx.listener(|this, _, w, cx| this.turn_page(false, w, cx))),
                 )
             })
@@ -375,7 +887,7 @@ impl Desktop {
                         .small()
                         .icon(IconName::ChevronRight)
                         .tooltip("Next Page")
-                        .disabled(self.busy.is_some() || end >= page.total)
+                        .disabled(self.is_locked() || end >= page.total)
                         .on_click(cx.listener(|this, _, w, cx| this.turn_page(true, w, cx))),
                 )
             })
@@ -485,7 +997,7 @@ impl Desktop {
                             } else {
                                 "Extract File…"
                             })
-                            .disabled(self.busy.is_some())
+                            .disabled(self.is_locked())
                             .on_click(cx.listener(|this, _, window, cx| this.extract(window, cx))),
                     )
                 })
@@ -560,10 +1072,39 @@ impl Render for Desktop {
                         )),
                 );
         }
-        if let Some(Busy::Running { label, token }) = &self.busy {
+        if self.create_options.is_some() {
+            root = root.child(self.creation_panel(cx));
+        }
+        if self.jobs.is_some() {
+            root = root.child(self.jobs_panel(cx));
+        }
+        if let Some(Busy::Running {
+            label,
+            token,
+            progress,
+            show_bytes,
+        }) = &self.busy
+        {
             // The rendered action owns the token of this operation only.
             let token = token.clone();
             let cancelled = token.check().is_err();
+            let progress = *progress;
+            let show_bytes = *show_bytes;
+            let noun = if progress.completed_entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            let stats = if show_bytes {
+                format!(
+                    "{} {noun} · {} read · {} written",
+                    progress.completed_entries,
+                    bytes(progress.input_bytes),
+                    bytes(progress.output_bytes)
+                )
+            } else {
+                format!("{} {noun}", progress.completed_entries)
+            };
             root = root.child(
                 v_flex()
                     .absolute()
@@ -573,21 +1114,37 @@ impl Render for Desktop {
                     .items_center()
                     .justify_center()
                     .child(
-                        h_flex()
+                        v_flex()
                             .p_5()
-                            .gap_5()
+                            .gap_4()
                             .rounded_lg()
                             .shadow_lg()
                             .bg(cx.theme().sidebar)
-                            .child(if cancelled { "Cancelling…" } else { *label })
                             .child(
-                                Button::new("cancel")
-                                    .label("Cancel")
-                                    .disabled(cancelled)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        token.cancel();
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_5()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(if cancelled { "Cancelling…" } else { *label })
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(stats),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("cancel")
+                                            .label("Cancel")
+                                            .disabled(cancelled)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                token.cancel();
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             );

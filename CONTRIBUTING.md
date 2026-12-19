@@ -91,14 +91,19 @@ offline browsing, literal extraction and changes between listing and
 extraction. For a manual check, follow the [desktop walkthrough](README.md#desktop-preview).
 Filter for `Фото/🪿` in both fixtures. The detached index should allow
 browsing only. Extract from the archive into a fresh directory, then repeat
-and check that the original file remains intact.
+and check that the original file remains intact. Create an archive from a
+folder with **New Archive…** or by dropping the folder on the window, try
+the compression and external-index options, cancel the destination picker
+once, then confirm that the result opens and shows the source files. Start a resumable job with
+`gaga pack <folder> -o <archive> --resumable`, open **Jobs…** in the app,
+and check pause, resume and cancel against the shared job store.
 
 The [GPUI tests](desktop/src/tests.rs) run as part of `cargo test`. They
 mount the production view in a test window, simulate path picker responses
-and input method composition, and exercise keyboard navigation, cancellation
-and extraction. For a platform check, also drop an archive from Finder,
-cancel the destination picker and verify that the filter and selection
-remain unchanged.
+and input method composition, and exercise keyboard navigation, creation,
+jobs, cancellation and extraction. For a platform check, also drop a folder from
+Finder and cancel the destination picker; verify that the previous filter
+and selection remain unchanged.
 
 ## HTTP workflow tests
 
