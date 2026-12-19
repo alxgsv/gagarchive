@@ -29,3 +29,4 @@ jobs:
       - run: cargo build --frozen --workspace
       - run: cargo test --frozen --workspace
       - run: cargo run --frozen -p gaga-core --example read
+      - run: cargo run --frozen -p gaga-core --example write

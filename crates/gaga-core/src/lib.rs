@@ -1,4 +1,10 @@
-//! Gagarchive v1 reader. Pass immutable byte slices, [FileSource] handles,
+//! Gagarchive v1 format API.
+//!
+//! [Writer] accepts a sequential sink and strictly ordered paths. Use
+//! [Writer::with_spools] for disk-backed index storage. [Writer::finish_with_index]
+//! produces an identical standalone index without reading the archive back.
+//!
+//! For reading, pass immutable byte slices, [FileSource] handles,
 //! or custom implementations of [ByteSource] or [AsyncByteSource].
 //!
 //! - [Reader::open] reads an archive with an embedded index.
@@ -22,9 +28,11 @@ mod index;
 mod payload;
 mod reader;
 mod source;
+mod writer;
 
 pub use error::{Error, ErrorKind, Result};
 pub use footer::{Footer, ObjectKind, ReadOptions};
 pub use index::{ArchiveInfo, Codec, Entry, EntryKind};
 pub use reader::{Entries, Pairing, Reader};
 pub use source::{AsyncByteSource, ByteSource, FileSource};
+pub use writer::{EntryMetadata, WriteOptions, WritePosition, Writer, new_archive_id};

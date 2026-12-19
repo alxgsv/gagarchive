@@ -66,6 +66,13 @@ pub(crate) fn check_digest(
     Ok(())
 }
 
+pub(crate) fn check_id(id: &[u8; 16]) -> Result<()> {
+    if id[6] >> 4 != 4 || id[8] >> 6 != 2 {
+        return Err(malformed("check UUIDv4"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_path(path: &str) -> Result<()> {
     if !(1..=65535).contains(&path.len())
         || path.contains(['\0', '\\'])
@@ -117,9 +124,7 @@ impl Fields<'_> {
             return Err(malformed("check reserved field"));
         }
         let id = self.bytes::<16>()?;
-        if id[6] >> 4 != 4 || id[8] >> 6 != 2 {
-            return Err(malformed("check UUIDv4"));
-        }
+        check_id(&id)?;
         Ok(id)
     }
 

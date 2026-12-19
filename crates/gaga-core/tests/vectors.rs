@@ -307,3 +307,70 @@ fn oversized_root_and_failed_page_reads_cannot_look_empty() {
         ErrorKind::Unavailable
     );
 }
+
+#[test]
+fn writer_reproduces_store_vectors_and_round_trips_both_codecs() {
+    use gaga_core::{EntryMetadata, WriteOptions, Writer};
+    for (name, expected) in manifest().valid {
+        let mut archive = Vec::new();
+        let mut index = Vec::new();
+        let id = hex::decode(expected.archive_id.replace('-', ""))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let options = WriteOptions {
+            archive_id: Some(id),
+            ..Default::default()
+        };
+        let mut writer = Writer::new(&mut archive, options).unwrap();
+        let mut entries = Vec::new();
+        let mut page = 1;
+        for item in &expected.entries {
+            if item.page != page {
+                writer.checkpoint().unwrap();
+                page = item.page;
+            }
+            let metadata = EntryMetadata {
+                mode: (item.mode != u16::MAX).then_some(item.mode),
+                mtime_ns: (item.timestamp() != i64::MIN).then_some(item.timestamp()),
+            };
+            let path = item.path();
+            let result = match &item.data_hex {
+                None => writer.add_directory(&path, metadata),
+                Some(data) => {
+                    let codec = if item.codec == 0 {
+                        Codec::Store
+                    } else {
+                        Codec::Zstandard
+                    };
+                    writer.add_file(&path, metadata, codec, &hex::decode(data).unwrap()[..])
+                }
+            };
+            entries.push(result.unwrap());
+        }
+        let info = writer.finish_with_index(&mut index).unwrap();
+        assert!(archive.ends_with(&index));
+        if expected.entries.iter().all(|item| item.codec == 0) {
+            assert_eq!(archive, fixture(&format!("{name}.gga")), "{name}");
+            assert_eq!(index, fixture(&format!("{name}.ggi")), "{name}");
+        }
+        let reader = Reader::open_pair(&archive[..], &index[..], OPTIONS).unwrap();
+        reader.verify().unwrap();
+        assert_eq!(reader.info(), &info);
+        assert_eq!(
+            reader
+                .entries("")
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            entries
+        );
+        for item in &expected.entries {
+            if let Some(data) = &item.data_hex {
+                let mut output = Vec::new();
+                reader.read_to(&item.path(), &mut output).unwrap();
+                assert_eq!(&hex::encode(output), data);
+            }
+        }
+    }
+}

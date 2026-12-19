@@ -16,6 +16,7 @@ cargo clippy --frozen --workspace --all-targets -- -D warnings
 cargo build --frozen --workspace
 cargo test --frozen --workspace
 cargo run --frozen -p gaga-core --example read
+cargo run --frozen -p gaga-core --example write
 ```
 
 ## Library boundaries
@@ -26,8 +27,8 @@ tests before connecting an operation to a CLI command or UI.
 - [gaga-core](crates/gaga-core/src/lib.rs) handles v1 bytes. CI compares its
   production and build dependencies against the
   [reviewed crate names](.github/core-dependencies.txt). Review changes
-  to the transitive dependencies of SHA-256 and Zstandard before updating
-  that list. Keep cloud SDKs, databases, terminal tools and language
+  to the dependencies of SHA-256, Zstandard and OS randomness before
+  updating that list. Keep cloud SDKs, databases, terminal tools and language
   runtimes outside this library.
 - [gaga-app](crates/gaga-app/src/lib.rs) owns operation policy, progress and
   cancellation. The [public API tests](crates/gaga-app/tests/public_api.rs)
@@ -44,6 +45,10 @@ The harness reads the [manifest](tests/vectors/manifest.json), checks
 fixture hashes, compares entries and decoded files, and asserts the error
 categories of invalid inputs. A recording source tests range selection,
 partial reads and a virtual index with only its footer in memory.
+
+The writer tests reproduce all Store-only fixtures byte for byte using
+the fixture UUIDs and page breaks. For compressed files, compare decoded
+bytes and verify the complete archive. See the [streaming measurements](plan/03-writer.md#streaming-measurements).
 
 Change the generator before updating vectors. Run it without `--check`
 to regenerate the files and review the manifest and binary changes together.

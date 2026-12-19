@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom = { version = "0.4", features = ["std"] }
 sha2 = "0.10"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
 

@@ -5,20 +5,20 @@ layout for a file, a pipe, or an S3 upload without seeking backward.
 
 ## Work
 
-- [ ] Expose a public `gaga-core` writer that accepts entry metadata and
+- [x] Expose a public `gaga-core` writer that accepts entry metadata and
   bytes or a stream per file. Support explicit empty directories. Reject
   duplicate, invalid, or out-of-order paths and missing parents. Document
   the required UTF-8 byte ordering for programmatic callers.
-- [ ] Generate one UUID per archive. Follow [§7](../docs/format-v1.md#7-writing-and-recovery).
+- [x] Generate one UUID per archive. Follow [§7](../docs/format-v1.md#7-writing-and-recovery).
   Stream each file, hash the original bytes, and emit either Store or a
   single independent v1 Zstandard frame using caller-selected settings.
   Leave automatic selection and source change detection to
   [the Application API](04-local-cli.md).
-- [ ] Spool complete index pages and descriptors to caller-provided storage
+- [x] Spool complete index pages and descriptors to caller-provided storage
   as entries finish. Support an in-memory implementation. Append
   magic, pages, root, and footer in order. Expose those same bytes for the
   optional external index, including when the sink cannot be read back.
-- [ ] Return file boundaries, archive offsets, and index positions for
+- [x] Return file boundaries, archive offsets, and index positions for
   [08](08-resumability.md). The application decides when they are durable.
   Expose explicit finalization and propagate backpressure, failed reads,
   short writes, cancellation, and errors while writing the footer.
@@ -33,3 +33,23 @@ layout for a file, a pipe, or an S3 upload without seeking backward.
   through the public Format API. Failed writes never report success.
 - Measure peak memory and temporary storage separately on a generated input
   larger than RAM. Local storage scales with metadata and bounded buffers.
+
+## Streaming measurements
+
+Local release build on macOS with 18 GiB of RAM. The test generated 1 MiB
+per entry using `io::repeat(i as u8).take(1 << 20)`, named entries
+`generated-{i:06}`, selected Store and used the default 64 KiB page target.
+Two files held the pages and descriptors. A sequential sink counted and
+discarded archive bytes. The test checked the final byte count against
+`ArchiveInfo`. No input files or full local archive were created.
+
+| Generated input | Files | Peak RSS (bytes) | Page spool (bytes) | Descriptor spool (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 GiB | 1,024 | 2,048,000 | 90,112 | 144 |
+| 20 GiB | 20,480 | 2,048,000 | 1,802,240 | 2,016 |
+
+Peak RSS is the process maximum reported by `/usr/bin/time -l`. The two
+scratch sizes are final file lengths, which grow monotonically. These
+measurements cover flat paths and local Store encoding. Compression,
+retained parent paths, buffering in the destination and in-memory spools
+can increase memory use. Network transfers were outside this test.

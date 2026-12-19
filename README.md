@@ -6,10 +6,43 @@ without downloading the whole archive. Each file is stored as-is or
 compressed independently with Zstandard.
 
 The [version 1 format specification](docs/format-v1.md) is a draft.
-The Rust [Format API](crates/gaga-core/src/lib.rs) can browse archives and
+The Rust [Format API](crates/gaga-core/src/lib.rs) can write archives, browse
 detached indexes, stream individual files, and verify a complete archive.
-Writing archives and CLI commands are still [planned](plan/01-workspace.md).
+Directory traversal and CLI commands are still [planned](plan/04-local-cli.md).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
+
+## Writing an archive in Rust
+
+Run the [writer example](crates/gaga-core/examples/write.rs) with
+`cargo run -p gaga-core --example write`. The archive destination only
+needs `std::io::Write`. Supply a byte slice or a `Read` stream for each file.
+
+```rust
+use gaga_core::{Codec, EntryMetadata, Writer};
+
+fn archive_note() -> gaga_core::Result<(Vec<u8>, Vec<u8>)> {
+    let mut archive = Vec::new();
+    let mut index = Vec::new();
+    let mut writer = Writer::new(&mut archive, Default::default())?;
+    let metadata = EntryMetadata::default();
+    writer.add_directory("notes", metadata)?;
+    writer.add_file("notes/a.txt", metadata, Codec::Store, &b"abc"[..])?;
+    writer.finish_with_index(&mut index)?;
+    Ok((archive, index))
+}
+```
+
+Add every parent directory explicitly. Sort complete paths by UTF-8 bytes,
+including separators. For instance, `p`, `p-`, `p/x` is the correct order.
+Select `Codec::Store` or `Codec::Zstandard` per file. Empty files always use
+Store. The writer generates a new UUIDv4 by default.
+
+`Writer::new` buffers the index in memory. For large indexes, pass two empty,
+private, seekable scratch files to `Writer::with_spools`. A checkpoint closes
+the current page and flushes buffers. The caller handles durable storage.
+Call `finish()` for the archive alone or `finish_with_index()` for a pair.
+After any failure discard incomplete outputs. Publish complete outputs only
+after finalization succeeds, with the archive first.
 
 ## Reading an archive in Rust
 
