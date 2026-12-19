@@ -686,3 +686,92 @@ fn setup_does_not_retry_or_fall_back_after_a_failed_create() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn reviewed_restore_and_first_read_reject_a_different_object() -> Result<()> {
+    let server = fixture::Server::start();
+    let client = client(&server);
+    let archive = S3Uri::parse_object("s3://photos/lifecycle.gga")?;
+    let status = client.restore_status(&archive, None)?;
+    let mut wrong = status.object.clone();
+    wrong.etag = Some("\"different\"".into());
+    let submit = |expected: &ObjectMetadata| {
+        client.restore_checked(
+            &archive,
+            None,
+            expected,
+            RestoreOptions::default(),
+            &CancellationToken::default(),
+            || panic!("no bookmark without a POST"),
+        )
+    };
+    assert_eq!(submit(&wrong).unwrap_err().kind(), ErrorKind::SourceChanged);
+    wrong = status.object.clone();
+    wrong.size += 1;
+    assert_eq!(submit(&wrong).unwrap_err().kind(), ErrorKind::SourceChanged);
+    assert!(server.trace().iter().all(|r| r.method == "HEAD"));
+
+    server.restored.store(true, Ordering::SeqCst);
+    assert_eq!(
+        submit(&status.object)?.action,
+        RestoreAction::AlreadyAvailable
+    );
+    assert_eq!(
+        client
+            .open_checked(&archive, None, &wrong)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SourceChanged
+    );
+    assert_eq!(
+        client
+            .open_checked(&archive, None, &status.object)?
+            .byte_len(),
+        status.object.size
+    );
+    assert!(server.trace().iter().all(|r| r.method != "POST"));
+    Ok(())
+}
+
+#[test]
+fn checked_restore_and_reads_only_send_an_explicit_null_version() -> Result<()> {
+    for version in [None, Some("null")] {
+        let server = fixture::Server::start();
+        let client = client(&server);
+        let archive = S3Uri::parse_object("s3://photos/null-version.gga")?;
+        let status = client.restore_status(&archive, version)?;
+        assert_eq!(status.object.version_id.as_deref(), Some("null"));
+        let mut saved = false;
+        let token = CancellationToken::default();
+        let result = client.restore_checked(
+            &archive,
+            version,
+            &status.object,
+            RestoreOptions::default(),
+            &token,
+            || {
+                assert!(server.trace().iter().all(|r| r.method == "HEAD"));
+                saved = true;
+            },
+        )?;
+        assert!(saved);
+        assert_eq!(result.action, RestoreAction::Accepted);
+        let source = client.open_checked(&archive, version, &status.object)?;
+        let mut bytes = Vec::new();
+        Reader::open(&source, Default::default())?.read_to("a", &mut bytes)?;
+        assert_eq!(bytes, b"abc");
+        // The CLI uses the unchecked entry point with the same version rules.
+        client.restore(&archive, version, RestoreOptions::default(), &token)?;
+        let trace = server.trace();
+        assert_eq!(trace.iter().filter(|r| r.method == "POST").count(), 2);
+        for request in trace {
+            assert_eq!(
+                request.path.contains("versionId=null"),
+                version.is_some(),
+                "{}",
+                request.path
+            );
+        }
+    }
+    Ok(())
+}

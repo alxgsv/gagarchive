@@ -109,6 +109,12 @@ impl S3Uri {
     }
 }
 
+// A null version in a response identifies the object, but only an explicit
+// request for that version should add versionId=null to subsequent calls.
+fn pinned_version<'a>(requested: Option<&'a str>, observed: Option<&'a str>) -> Option<&'a str> {
+    requested.or_else(|| observed.filter(|id| *id != "null"))
+}
+
 /// Selected HeadObject fields, including optional offline pairing hints.
 /// Caller-supplied metadata alone cannot establish a verified pairing.
 #[derive(Clone, Debug)]

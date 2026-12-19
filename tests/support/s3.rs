@@ -265,6 +265,9 @@ fn respond(
         return reply(200,"Content-Type: text/xml\r\n",br#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBKEY</AccessKeyId><SecretAccessKey>fixtureOnlySecret</SecretAccessKey><SessionToken>fixtureOnlyToken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"#);
     }
     if request.restore_xml.is_some() {
+        if path == "/photos/null-version.gga" {
+            return reply(202, "", b"");
+        }
         if path == "/photos/cold.gga" {
             assert!(!request.path.contains("versionId="));
             return reply(202, "", b"");
@@ -283,7 +286,10 @@ fn respond(
         if path == "/photos/lost.gga" {
             return;
         }
-        assert_eq!(path, "/photos/lifecycle.gga");
+        assert!(matches!(
+            path,
+            "/photos/lifecycle.gga" | "/photos/selection.gga"
+        ));
         *pending = true;
         return reply(202, "", b"");
     }
@@ -308,12 +314,38 @@ fn respond(
         return reply(200, "Content-Type: application/xml\r\n", xml.as_bytes());
     }
     let index = path.ends_with(".ggi");
-    let bytes: &[u8] = if index {
+    let bytes: &[u8] = if path == "/photos/selection.ggi" {
+        include_bytes!("../vectors/multipage.ggi")
+    } else if path == "/photos/selection.gga" {
+        include_bytes!("../vectors/multipage.gga")
+    } else if index {
         include_bytes!("../vectors/single.ggi")
     } else {
         include_bytes!("../vectors/single.gga")
     };
     if request.method == "HEAD" && path != "/photos/cold.gga" && path.ends_with(".gga") {
+        if path == "/photos/selection.gga" && request.path.contains("versionId=older") {
+            return reply(
+                200,
+                "ETag: \"v0\"\r\nx-amz-version-id: older\r\nx-amz-storage-class: DEEP_ARCHIVE\r\n",
+                include_bytes!("../vectors/single.gga"),
+            );
+        }
+        if path == "/photos/null-version.gga" {
+            return reply(
+                200,
+                "ETag: \"v1\"\r\nx-amz-version-id: null\r\nx-amz-storage-class: DEEP_ARCHIVE\r\n",
+                bytes,
+            );
+        }
+        if path == "/photos/replaceable.gga" {
+            let etag = if ready { "v2" } else { "v1" };
+            return reply(
+                200,
+                &format!("ETag: \"{etag}\"\r\nx-amz-storage-class: DEEP_ARCHIVE\r\n"),
+                bytes,
+            );
+        }
         if path == "/photos/missing.gga" {
             return reply(404, "", b"");
         }
@@ -322,10 +354,12 @@ fn respond(
             headers += "x-amz-storage-class: DEEP_ARCHIVE\r\n";
         }
         headers += match path {
-            "/photos/lifecycle.gga" if ready => {
+            "/photos/lifecycle.gga" | "/photos/selection.gga" if ready => {
                 "x-amz-restore: ongoing-request=\"false\", expiry-date=\"Thu, 01 Jan 2099 00:00:00 GMT\"\r\n"
             }
-            "/photos/lifecycle.gga" if *pending => "x-amz-restore: ongoing-request=\"true\"\r\n",
+            "/photos/lifecycle.gga" | "/photos/selection.gga" if *pending => {
+                "x-amz-restore: ongoing-request=\"true\"\r\n"
+            }
             "/photos/past.gga" => {
                 "x-amz-restore: ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\"\r\n"
             }
@@ -345,7 +379,7 @@ fn respond(
     }
     let fault = if request.principal == "EXPIRED" {
         Some((403, "ExpiredToken"))
-    } else if path == "/photos/lifecycle.gga" && !ready {
+    } else if matches!(path, "/photos/lifecycle.gga" | "/photos/selection.gga") && !ready {
         Some((403, "InvalidObjectState"))
     } else if path.contains("denied") {
         Some((403, "AccessDenied"))

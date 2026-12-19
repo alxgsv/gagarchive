@@ -1,5 +1,11 @@
-use super::{Busy, Compression, Desktop, JobAction, JobsView, Pairing, Request, Row};
-use gaga_app::{JobPhase, PackJobStatus, s3::JobStatus as UploadJobStatus};
+mod restore;
+use super::{
+    Busy, Compression, CreateOptions, Desktop, JobAction, JobsView, Pairing, Request, Row,
+};
+use gaga_app::{
+    JobPhase, PackJobStatus,
+    s3::{ArchiveClass, JobStatus as UploadJobStatus},
+};
 use gpui_kit::{
     assets::IconName,
     base::Selectable as _,
@@ -122,6 +128,13 @@ pub(super) fn s3_job_controls(
     (can_pause, can_resume, can_cancel)
 }
 
+pub(super) fn archive_class_label(class: ArchiveClass) -> &'static str {
+    match class {
+        ArchiveClass::DeepArchive => "Glacier Deep Archive",
+        ArchiveClass::Standard => "Standard",
+    }
+}
+
 pub(super) fn s3_job_kind(job: &UploadJobStatus) -> &'static str {
     if job.direct_pack { "s3-pack" } else { "upload" }
 }
@@ -240,19 +253,231 @@ impl Desktop {
             .disabled(self.busy.is_some())
             .label(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(options) = &mut this.create_options {
+                if let Some(options) = &mut this.create_options
+                    && options.compression != value
+                {
                     options.compression = value;
+                    options.s3_estimate = None;
+                    options.error = None;
                     cx.notify();
                 }
             }))
     }
 
-    fn creation_panel(&self, cx: &Context<Self>) -> AnyElement {
+    fn storage_class_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: ArchiveClass,
+        cx: &Context<Self>,
+    ) -> Button {
+        let selected = self
+            .create_options
+            .as_ref()
+            .is_some_and(|options| options.s3_storage_class == value);
+        Button::new(id)
+            .secondary()
+            .small()
+            .rounded(px(6.))
+            .selected(selected)
+            .disabled(self.busy.is_some())
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(options) = &mut this.create_options
+                    && options.s3_storage_class != value
+                {
+                    options.s3_storage_class = value;
+                    options.s3_estimate = None;
+                    options.error = None;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn creation_s3_section(
+        &self,
+        options: &CreateOptions,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let estimate = options.s3_estimate.as_ref();
+        let line = |label: &'static str, value: String| {
+            h_flex()
+                .items_start()
+                .gap_2()
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .w(px(78.))
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("S3 archive destination"),
+                    )
+                    .child(
+                        Input::new(&self.create_s3_uri)
+                            .id("create-s3-uri")
+                            .aria_label("S3 archive destination")
+                            .small()
+                            .h(px(27.))
+                            .disabled(busy),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child("Example: s3://my-archive/archives/photos.2024.gga"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("AWS profile"),
+                            )
+                            .child(
+                                Input::new(&self.create_s3_profile)
+                                    .id("create-s3-profile")
+                                    .aria_label("AWS profile")
+                                    .small()
+                                    .h(px(27.))
+                                    .disabled(busy),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("AWS region"),
+                            )
+                            .child(
+                                Input::new(&self.create_s3_region)
+                                    .id("create-s3-region")
+                                    .aria_label("AWS region")
+                                    .small()
+                                    .h(px(27.))
+                                    .disabled(busy),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Archive storage class"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.storage_class_button(
+                                "storage-deep",
+                                "Deep Archive",
+                                ArchiveClass::DeepArchive,
+                                cx,
+                            ))
+                            .child(self.storage_class_button(
+                                "storage-standard",
+                                "Standard",
+                                ArchiveClass::Standard,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "The sibling .ggi index is always published in Standard storage. \
+                                 Leave profile and region blank to use the AWS environment and SDK configuration.",
+                            ),
+                    ),
+            )
+            .when_some(estimate, |section, estimate| {
+                section.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Transfer estimate"),
+                        )
+                        .child(line(
+                            "Archive",
+                            format!(
+                                "{} ({}, {})",
+                                estimate.archive(),
+                                archive_class_label(estimate.storage_class),
+                                estimate.storage_class.as_str()
+                            ),
+                        ))
+                        .child(line(
+                            "Index",
+                            format!("{} (STANDARD)", estimate.index()),
+                        ))
+                        .child(line(
+                            "Encoded size",
+                            format!(
+                                "≤ {} archive · ≤ {} index",
+                                bytes(estimate.max_archive_bytes),
+                                bytes(estimate.max_index_bytes)
+                            ),
+                        ))
+                        .child(line("Part size", bytes(estimate.part_bytes)))
+                        .child(line("Local scratch", bytes(estimate.scratch_bytes)))
+                        .child(line("Stage prefix", estimate.stage_prefix.clone())),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn creation_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
         let Some(options) = &self.create_options else {
             return div().into_any_element();
         };
         let theme = cx.theme();
         let busy = self.busy.is_some();
+        let estimating = matches!(self.busy, Some(Busy::Estimating { .. }));
+        let estimating_cancelled = matches!(
+            &self.busy,
+            Some(Busy::Estimating { token }) if token.check().is_err()
+        );
+        let s3 = options.s3_destination;
         let job_store_available = self.jobs_dir.is_some();
         let source_name = options
             .source
@@ -271,6 +496,22 @@ impl Desktop {
         } else {
             "The archive stores an embedded index only."
         };
+        let destination_hint = if s3 {
+            "Uploads directly to S3 and always publishes a sibling .ggi index in Standard storage."
+        } else {
+            "Writes an archive file to a local folder."
+        };
+        let action_label = if estimating {
+            "Estimating…"
+        } else if s3 {
+            if options.s3_estimate.is_some() {
+                "Start S3 Creation"
+            } else {
+                "Review Estimate"
+            }
+        } else {
+            "Choose Destination…"
+        };
         v_flex()
             .absolute()
             .inset_0()
@@ -281,11 +522,10 @@ impl Desktop {
             .child(
                 v_flex()
                     .id("creation-panel")
-                    .w(px(380.))
-                    .max_h(px(440.))
-                    .overflow_y_scroll()
+                    .w(px(if s3 { 460. } else { 380. }))
+                    .max_h(max_height)
                     .p_5()
-                    .gap_4()
+                    .gap_3()
                     .rounded_lg()
                     .shadow_lg()
                     .border_1()
@@ -293,6 +533,7 @@ impl Desktop {
                     .bg(theme.sidebar)
                     .child(
                         v_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .child(
                                 div()
@@ -315,122 +556,204 @@ impl Desktop {
                     )
                     .child(
                         v_flex()
-                            .gap_2()
+                            .id("creation-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .gap_3()
+                            .pr_1()
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Compression"),
-                            )
-                            .child(
-                                h_flex()
+                                v_flex()
                                     .gap_2()
-                                    .child(self.compression_button(
-                                        "compression-auto",
-                                        "Auto",
-                                        Compression::Auto,
-                                        cx,
-                                    ))
-                                    .child(self.compression_button(
-                                        "compression-store",
-                                        "Store",
-                                        Compression::Store,
-                                        cx,
-                                    ))
-                                    .child(self.compression_button(
-                                        "compression-zstd",
-                                        "Zstandard",
-                                        Compression::Zstandard,
-                                        cx,
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Destination"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("destination-local")
+                                                    .secondary()
+                                                    .small()
+                                                    .rounded(px(6.))
+                                                    .selected(!s3)
+                                                    .disabled(busy)
+                                                    .label("Local file")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.select_creation_destination(
+                                                                false, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("destination-s3")
+                                                    .secondary()
+                                                    .small()
+                                                    .rounded(px(6.))
+                                                    .selected(s3)
+                                                    .disabled(busy)
+                                                    .label("S3 archive")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.select_creation_destination(
+                                                                true, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(destination_hint),
+                                    ),
+                            )
+                            .when(s3, |panel| {
+                                panel.child(self.creation_s3_section(options, busy, cx))
+                            })
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Compression"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(self.compression_button(
+                                                "compression-auto",
+                                                "Auto",
+                                                Compression::Auto,
+                                                cx,
+                                            ))
+                                            .child(self.compression_button(
+                                                "compression-store",
+                                                "Store",
+                                                Compression::Store,
+                                                cx,
+                                            ))
+                                            .child(self.compression_button(
+                                                "compression-zstd",
+                                                "Zstandard",
+                                                Compression::Zstandard,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(compression_hint),
+                                    ),
+                            )
+                            .when(!s3, |panel| {
+                                panel.child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("external-index")
+                                                .secondary()
+                                                .small()
+                                                .rounded(px(6.))
+                                                .selected(options.external_index)
+                                                .disabled(busy)
+                                                .label(if options.external_index {
+                                                    "External .ggi index: on"
+                                                } else {
+                                                    "External .ggi index: off"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(options) =
+                                                        &mut this.create_options
+                                                    {
+                                                        options.external_index =
+                                                            !options.external_index;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.muted_foreground)
+                                                .child(index_hint),
+                                        ),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("resumable")
+                                            .secondary()
+                                            .small()
+                                            .rounded(px(6.))
+                                            .selected(options.resumable)
+                                            .disabled(busy || !job_store_available)
+                                            .label(if !job_store_available {
+                                                "Resumable: unavailable"
+                                            } else if options.resumable {
+                                                "Resumable: on"
+                                            } else {
+                                                "Resumable: off"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.jobs_dir.is_some()
+                                                    && let Some(options) =
+                                                        &mut this.create_options
+                                                {
+                                                    options.resumable = !options.resumable;
+                                                    options.s3_estimate = None;
+                                                    options.error = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(if !job_store_available {
+                                                "Set GAGA_JOBS_DIR to use resumable packing."
+                                            } else if options.resumable {
+                                                if s3 {
+                                                    "Keeps the S3 upload resumable from the shared Jobs panel."
+                                                } else {
+                                                    "Checkpoints each entry in the shared job store so you can pause and resume from Jobs."
+                                                }
+                                            } else if s3 {
+                                                "Runs a one-shot S3 transfer when started."
+                                            } else {
+                                                "Writes the archive in a temporary location and publishes it when finished."
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(compression_hint),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("external-index")
-                                    .secondary()
-                                    .small()
-                                    .rounded(px(6.))
-                                    .selected(options.external_index)
-                                    .disabled(busy)
-                                    .label(if options.external_index {
-                                        "External .ggi index: on"
+                                    .child(if s3 && options.s3_estimate.is_some() {
+                                        "Reserve the local scratch space shown above. The archive and sibling .ggi are uploaded directly to S3."
+                                    } else if s3 {
+                                        "Reviewing the estimate shows archive, index and local scratch space. No S3 requests are sent."
                                     } else {
-                                        "External .ggi index: off"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(options) = &mut this.create_options {
-                                            options.external_index = !options.external_index;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(index_hint),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("resumable")
-                                    .secondary()
-                                    .small()
-                                    .rounded(px(6.))
-                                    .selected(options.resumable)
-                                    .disabled(busy || !job_store_available)
-                                    .label(if !job_store_available {
-                                        "Resumable: unavailable"
-                                    } else if options.resumable {
-                                        "Resumable: on"
-                                    } else {
-                                        "Resumable: off"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.jobs_dir.is_some()
-                                            && let Some(options) = &mut this.create_options
-                                        {
-                                            options.resumable = !options.resumable;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(if !job_store_available {
-                                        "Set GAGA_JOBS_DIR to use resumable packing."
-                                    } else if options.resumable {
-                                        "Checkpoints each entry in the shared job store so you can pause and resume from Jobs."
-                                    } else {
-                                        "Writes the archive in a temporary location and publishes it when finished."
+                                        "Packing uses temporary space next to the destination. Keep room for a staging copy."
                                     }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Packing uses temporary space next to the destination. \
-                                 Keep room for a staging copy.",
                             ),
                     )
                     .when_some(options.error.as_ref(), |panel, error| {
                         panel.child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(12.))
                                 .text_color(theme.danger)
                                 .child(error.clone()),
@@ -438,15 +761,24 @@ impl Desktop {
                     })
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .justify_end()
                             .gap_2()
                             .child(
                                 Button::new("create-cancel")
                                     .small()
-                                    .label("Cancel")
-                                    .disabled(busy)
+                                    .label(if estimating_cancelled {
+                                        "Cancelling…"
+                                    } else {
+                                        "Cancel"
+                                    })
+                                    .disabled(busy && (!estimating || estimating_cancelled))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_creation(window, cx);
+                                        if matches!(this.busy, Some(Busy::Estimating { .. })) {
+                                            this.pause_or_cancel(cx);
+                                        } else {
+                                            this.cancel_creation(window, cx);
+                                        }
                                     })),
                             )
                             .child(
@@ -454,7 +786,7 @@ impl Desktop {
                                     .primary()
                                     .small()
                                     .rounded(px(7.))
-                                    .label("Choose Destination…")
+                                    .label(action_label)
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_creation(window, cx);
@@ -465,7 +797,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn s3_panel(&self, cx: &Context<Self>) -> AnyElement {
+    fn s3_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
         let Some(panel) = &self.s3_open else {
             return div().into_any_element();
         };
@@ -481,11 +813,11 @@ impl Desktop {
             .child(
                 v_flex()
                     .id("s3-panel")
-                    .w(px(440.))
-                    .max_h(px(520.))
+                    .w(px(460.))
+                    .max_h(max_height)
                     .overflow_y_scroll()
                     .p_5()
-                    .gap_4()
+                    .gap_3()
                     .rounded_lg()
                     .shadow_lg()
                     .border_1()
@@ -498,15 +830,18 @@ impl Desktop {
                                 div()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Open S3 Location"),
+                                    .child(if panel.restore_index { "Restore from Index" } else { "Open S3 Location" }),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
                                     .child(
-                                        "Open an explicit .gga archive or .ggi index. \
-                                         Credentials stay in the native AWS provider.",
+                                        if panel.restore_index {
+                                            "Enter the S3 location of the matching .gga archive to review your selection."
+                                        } else {
+                                            "Open a .gga archive or .ggi index. Choose Restore… to check a .gga without downloading it."
+                                        },
                                     ),
                             ),
                     )
@@ -532,6 +867,24 @@ impl Desktop {
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
                                     .child("Example: s3://my-archive/archives/photos.2024.gga"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Version ID"),
+                            )
+                            .child(
+                                Input::new(&self.s3_version)
+                                    .id("s3-version")
+                                    .aria_label("S3 version ID")
+                                    .small()
+                                    .h(px(27.))
+                                    .disabled(busy),
                             ),
                     )
                     .child(
@@ -610,6 +963,16 @@ impl Desktop {
                                     })),
                             )
                             .child(
+                                Button::new("s3-restore")
+                                    .small()
+                                    .label("Restore…")
+                                    .disabled(busy)
+                                    .tooltip("Check archive status and review restore options")
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.review_restore(w, cx)),
+                                    ),
+                            )
+                            .when(!panel.restore_index, |row| row.child(
                                 Button::new("s3-open")
                                     .primary()
                                     .small()
@@ -619,8 +982,11 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_s3(window, cx);
                                     })),
-                            ),
-                    ),
+                            )),
+                    )
+                    .when(!panel.restore_index && !self.restores.bookmarks.is_empty(), |card| {
+                        card.child(self.restore_bookmarks(cx))
+                    }),
             )
             .into_any_element()
     }
@@ -1324,6 +1690,27 @@ impl Desktop {
                 )
             })
             .child(label)
+            .when(self.has_detached_index(), |bar| {
+                bar.child(
+                    Button::new("index-restore")
+                        .small()
+                        .label("Restore…")
+                        .disabled(self.is_locked())
+                        .on_click(cx.listener(|this, _, w, cx| this.review_restore(w, cx))),
+                )
+            })
+            .when(!self.restored_ids.is_empty(), |bar| {
+                bar.child(
+                    Button::new("show-all")
+                        .small()
+                        .label("Show All Files")
+                        .disabled(self.is_locked())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restored_ids.clear();
+                            this.load_page(0, cx);
+                        })),
+                )
+            })
             .when(paginated, |bar| {
                 bar.child(
                     Button::new("next")
@@ -1377,7 +1764,7 @@ impl Desktop {
             let folders = checked.iter().filter(|row| row.directory).count();
             let files = checked.len() - folders;
             let help = if detached {
-                "Open the matching .gga archive to extract files."
+                "Open the matching .gga archive or choose Restore… below the file list."
             } else if folders == 0 {
                 "Extracts the selected files. Existing files are kept."
             } else if files == 0 {
@@ -1465,7 +1852,7 @@ impl Desktop {
             .unwrap_or(("Archive root", &row.path));
         let detached = !self.can_extract();
         let help = if detached {
-            "Open the matching .gga archive to extract files."
+            "Open the matching .gga archive or choose Restore… below the file list."
         } else if row.directory {
             "Includes all contents. Existing files are kept."
         } else {
@@ -1582,6 +1969,9 @@ impl Render for Desktop {
         } else {
             root = root.child(self.welcome(cx));
         }
+        if !self.restores.bookmarks.is_empty() {
+            root = root.child(self.restore_summary(cx));
+        }
         if let Some(message) = &self.notice {
             root =
                 root.child(
@@ -1605,10 +1995,19 @@ impl Render for Desktop {
                 );
         }
         if self.create_options.is_some() {
-            root = root.child(self.creation_panel(cx));
+            let available = window.viewport_size().height - px(48.);
+            let max_height = if available < px(360.) {
+                px(360.)
+            } else {
+                available
+            };
+            root = root.child(self.creation_panel(max_height, cx));
         }
         if self.s3_open.is_some() && !matches!(&self.busy, Some(Busy::Running { .. })) {
-            root = root.child(self.s3_panel(cx));
+            root = root.child(self.s3_panel(window.viewport_size().height - px(40.), cx));
+        }
+        if self.restores.panel.is_some() {
+            root = root.child(self.restore_panel(window.viewport_size().height - px(40.), cx));
         }
         if self.jobs.is_some() {
             root = root.child(self.jobs_panel(cx));

@@ -51,18 +51,52 @@ the app adds the `.gga` extension when it is missing, shows live entry and
 byte progress, and opens the result when it finishes. Resumable creation
 writes checkpoints to the shared job store, so pausing keeps the job in
 **Jobs**. Dropping a folder also starts this flow. Use **⌘O** or **Open…**
-to browse an existing local archive or index.
+to browse an existing local archive or index. In the creation panel switch
+**Destination** to **S3 archive** to enter an explicit
+`s3://bucket/key.gga` destination, optional AWS profile and region, and an
+archive storage class (**Deep Archive** by default or **Standard**). The
+sibling `.ggi` index is always published in Standard storage. Choose
+**Review Estimate** to inspect both destinations, storage classes,
+upper-bound archive and index sizes, part size, local scratch space and
+staging prefix before starting; no S3 requests are sent while estimating.
+**Start S3 Creation** streams the archive directly to S3, or creates a
+resumable `UploadJobs` job in the shared **Jobs** panel when **Resumable**
+is on. Standard archives open in the browser. Deep Archive creations open
+their `.ggi` index for browsing and selection. Credentials stay in the native AWS
+provider.
 
 Use **⇧⌘O**, **Open S3…** or **File > Open S3 Location…** to open an
 explicit `s3://bucket/key.gga` archive or `s3://bucket/key.ggi` detached
-index. Optionally enter an AWS profile and region; leave them blank to use
+index. Optionally specify the object's version ID. Leave the AWS profile
+and region blank to use
 `AWS_PROFILE`, `AWS_REGION`, the shared AWS profile and the SDK provider
 chain. Credentials stay in the native AWS SDK provider and are never stored
 in the app or its settings. The app pins the selected S3 object version,
 filters its paths like a local archive, and uses checked extraction that
-rechecks identity and pairing. A detached `.ggi` index is browsing-only.
-Opening an S3 location never requests restoration; use its `.ggi` to browse
-a cold archive in the desktop preview.
+rechecks identity and pairing. Opening an S3 location never requests a restore.
+
+To recover files from **Deep Archive**, open a local or S3 `.ggi`, select
+files or folders, then choose **Restore…** below the list. For a local
+index, enter the matching S3 archive URI. For an S3 index, the app suggests
+the sibling `.gga`. Use **Edit Location…** to specify an archive version
+or switch to a profile with restore access. Without an index, enter the
+`.gga` URI in **Open S3…** and choose **Restore…**.
+
+Review the status, whole archive size and selection size. Choose **Bulk**
+or **Standard** and how many days to keep the temporary copy. Only
+**Request Restore** sends a restore request. AWS may charge for retrieving
+the **whole archive** and storing the temporary copy. The selection controls
+what you download once the archive is available.
+
+Use **Refresh Status** to check progress. The app saves a private bookmark
+under `~/.local/state/gaga/restores` before submitting a request and checks
+S3 on launch. Bookmarks hold the URI, version, object identity, profile and
+region references, and index identity and row numbers for a selection.
+After reopening, choose **View Restores… → Check → Open Archive**. The app
+checks the embedded index against your original selection. Extract the
+selected files normally or choose **Show All Files**. **Forget** removes
+the local bookmark. S3 manages the restore and temporary copy independently
+of the **Jobs** panel.
 
 Use **⌘J** or **Jobs…** to inspect local resumable packing jobs and S3
 `upload` / `s3-pack` jobs from the shared CLI and desktop job store. The
@@ -89,8 +123,8 @@ This preview keeps one listing in memory, up to 100,000 entries and
 16 MiB of UTF-8 path names. Local browsing needs no catalog, CLI
 installation or AWS credentials; S3 locations use the native AWS SDK and
 your configured profile or environment. Use the [CLI](#local-cli) for
-larger listings, globs, creating S3 jobs, direct S3 packing and restore
-operations.
+larger listings, globs, uploading existing local archives to S3 and direct
+S3 packing options outside the app.
 
 ## Writing an archive in Rust
 

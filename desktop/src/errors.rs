@@ -51,7 +51,7 @@ pub fn explain(e: Error) -> String {
                 "AWS access denied. Check the profile permissions for this archive or index."
             }
             gaga_app::s3::AwsError::RestoreRequired => {
-                "This S3 archive is in cold storage. Browse its .ggi index instead."
+                "This archive is in cold storage. Choose Restore… to check availability or open its .ggi index."
             }
         }
         .into();
@@ -72,7 +72,9 @@ pub fn explain(e: Error) -> String {
         ErrorKind::ResourceLimit
             if matches!(
                 e.operation(),
-                "store local inventory" | "access job journal"
+                "store local inventory"
+                    | "access job journal"
+                    | "insufficient disk space for S3 part and index spools"
             ) =>
         {
             return "Not enough disk space. Free up space or choose another destination.".into();
@@ -208,6 +210,11 @@ mod tests {
         assert!(!explain(input_limit).contains("command-line"));
         let journal = Error::new(ErrorKind::ResourceLimit, "access job journal");
         assert!(explain(journal).contains("disk space"));
+        let scratch = Error::new(
+            ErrorKind::ResourceLimit,
+            "insufficient disk space for S3 part and index spools",
+        );
+        assert!(explain(scratch).contains("disk space"));
         assert!(
             explain(Error::new(
                 ErrorKind::Unsupported,
