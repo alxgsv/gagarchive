@@ -1,3 +1,4 @@
+pub(crate) mod jobs;
 use crate::local::{
     io_errno, io_error, limit, open_child, open_input, os_error, parent, publish, require_free,
     sidecar_path,
@@ -259,10 +260,7 @@ fn inventory<D>(
     Ok(db)
 }
 
-/// Pack the contents of a directory, or one file under its base name.
-/// Publish only complete outputs. A late sidecar conflict leaves a valid archive.
-pub fn pack(options: &PackOptions, ctx: &mut OperationContext<'_>) -> Result<PackReport> {
-    ctx.cancellation.check()?;
+fn check_destination(options: &PackOptions) -> Result<()> {
     require_free(&options.destination)?;
     let sidecar = sidecar_path(&options.destination);
     if options.create_external_index {
@@ -278,6 +276,15 @@ pub fn pack(options: &PackOptions, ctx: &mut OperationContext<'_>) -> Result<Pac
         }
         require_free(&sidecar)?;
     }
+    Ok(())
+}
+
+/// Pack the contents of a directory, or one file under its base name.
+/// Publish only complete outputs. A late sidecar conflict leaves a valid archive.
+pub fn pack(options: &PackOptions, ctx: &mut OperationContext<'_>) -> Result<PackReport> {
+    ctx.cancellation.check()?;
+    check_destination(options)?;
+    let sidecar = sidecar_path(&options.destination);
     let job = tempfile::Builder::new()
         .prefix(".gaga-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -301,6 +308,31 @@ pub fn pack(options: &PackOptions, ctx: &mut OperationContext<'_>) -> Result<Pac
     Ok(report)
 }
 
+fn checked_source(path: &Path) -> Result<PathBuf> {
+    // A trailing slash or '/.' would make the kernel follow a directory
+    // symlink before O_NOFOLLOW can check the final component.
+    let source: std::path::PathBuf = path.components().collect();
+    let source_type = source
+        .symlink_metadata()
+        .map_err(io_error("inspect source"))?
+        .file_type();
+    if !source_type.is_file() && !source_type.is_dir() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "source is a link or special file",
+        ));
+    }
+    Ok(source)
+}
+
+fn reopen_error(error: Error) -> Error {
+    use rustix::io::Errno;
+    match io_errno(&error) {
+        Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => changed(),
+        _ => error,
+    }
+}
+
 pub(crate) struct PreparedPack {
     db: Connection,
     source: PathBuf,
@@ -316,19 +348,7 @@ impl PreparedPack {
         job: &Path,
         ctx: &OperationContext<'_>,
     ) -> Result<Self> {
-        // A trailing slash or '/.' would make the kernel follow a directory
-        // symlink before O_NOFOLLOW can check the final component.
-        let source: std::path::PathBuf = options.source.components().collect();
-        let source_type = source
-            .symlink_metadata()
-            .map_err(io_error("inspect source"))?
-            .file_type();
-        if !source_type.is_file() && !source_type.is_dir() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "source is a link or special file",
-            ));
-        }
+        let source = checked_source(&options.source)?;
         let root = open_input(&source)?;
         let root_state = snapshot(&root)?;
         let directory = root_state.directory;
@@ -432,13 +452,7 @@ impl PreparedPack {
                     } else {
                         open_input(&source)
                     }
-                    .map_err(|error| {
-                        use rustix::io::Errno;
-                        match io_errno(&error) {
-                            Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => changed(),
-                            _ => error,
-                        }
-                    })
+                    .map_err(reopen_error)
                 };
                 let mut file = reopen()?;
                 if snapshot(&file)? != expected {

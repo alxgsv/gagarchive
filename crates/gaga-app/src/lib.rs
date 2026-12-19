@@ -5,7 +5,10 @@ mod archive;
 mod extract;
 #[cfg(feature = "http")]
 pub mod http;
+mod job;
 mod local;
+pub use job::{JobFailure, JobPhase};
+pub use pack::jobs::{PackJobStatus, PackJobs};
 mod pack;
 #[cfg(any(feature = "http", feature = "s3"))]
 mod remote;

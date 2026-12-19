@@ -364,3 +364,66 @@ fn independent_frames_keep_smaller_windows_and_cap_large_ones() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn restore_payload_prefix_rebuilds_index_without_rewriting_payloads() -> Result<()> {
+    let mut bytes = Vec::new();
+    let mut writer = Writer::new(&mut bytes, WriteOptions::default())?;
+    let dir = writer.add_directory("a", META)?;
+    let file = writer.add_file("a/b", META, Codec::Zstandard, &b"original"[..])?;
+    let settings = WriteOptions {
+        archive_id: Some(writer.archive_id()),
+        ..Default::default()
+    };
+    drop(writer);
+    let header = bytes[..32].try_into().unwrap();
+    let end = bytes.len() as u64;
+    let spool = || Cursor::new(Vec::new());
+    let mut gap = file.clone();
+    gap.data_offset += 1;
+    let mut wrong = settings;
+    wrong.archive_id.as_mut().unwrap()[0] ^= 1;
+    for (opts, size, entries) in [
+        (settings, end, vec![file.clone()]),
+        (settings, end, vec![dir.clone(), gap]),
+        (settings, end + 1, vec![dir.clone(), file.clone()]),
+        (settings, end - 1, vec![dir.clone(), file.clone()]),
+        (wrong, end, vec![dir.clone(), file.clone()]),
+        (settings, end, vec![dir.clone(), dir.clone(), file.clone()]),
+    ] {
+        assert!(
+            Writer::with_payload_prefix(
+                &mut bytes,
+                opts,
+                spool(),
+                spool(),
+                &header,
+                size,
+                entries.into_iter().map(Ok)
+            )
+            .is_err()
+        );
+        assert_eq!(bytes.len() as u64, end);
+    }
+    let original = bytes.clone();
+    let mut resumed = Writer::with_payload_prefix(
+        &mut bytes,
+        settings,
+        spool(),
+        spool(),
+        &header,
+        end,
+        [Ok(dir), Ok(file)],
+    )?;
+    resumed.add_file("a/c", META, Codec::Store, &b"new"[..])?;
+    let mut index = Vec::new();
+    resumed.finish_with_index(&mut index)?;
+    assert!(bytes.starts_with(&original));
+    let reader = Reader::open_pair(&bytes[..], &index[..], Default::default())?;
+    reader.verify()?;
+    let mut payload = Vec::new();
+    reader.read_to("a/b", &mut payload)?;
+    reader.read_to("a/c", &mut payload)?;
+    assert_eq!(payload, b"originalnew");
+    Ok(())
+}

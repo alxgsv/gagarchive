@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use std::fs::{self, File, Metadata};
 use std::os::unix::{
     ffi::{OsStrExt, OsStringExt},
-    fs::{DirBuilderExt, MetadataExt},
+    fs::MetadataExt,
 };
 use std::path::{Path, PathBuf};
 
@@ -24,80 +24,8 @@ pub struct UploadJobOptions {
     pub aws: AwsOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobFailure {
-    Busy,
-    MissingUpload,
-    Cancelled,
-    InvalidJournal,
-    Published,
-}
-impl std::fmt::Display for JobFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for JobFailure {}
-impl JobFailure {
-    pub fn from_error(error: &Error) -> Option<Self> {
-        use std::error::Error as _;
-        error.source()?.downcast_ref::<Self>().cloned()
-    }
-    fn error(self) -> Error {
-        let (kind, msg) = match self {
-            Self::Busy => (ErrorKind::Unavailable, "another worker owns this job"),
-            Self::MissingUpload => (
-                ErrorKind::Unavailable,
-                "multipart upload no longer exists. Start a new upload",
-            ),
-            Self::Cancelled => (ErrorKind::Cancelled, "job was discarded"),
-            Self::InvalidJournal => (
-                ErrorKind::Integrity,
-                "inconsistent or unsupported upload journal",
-            ),
-            Self::Published => (
-                ErrorKind::AlreadyExists,
-                "archive publication started. Resume to preserve the index",
-            ),
-        };
-        Error::new(kind, msg).with_source(self)
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobPhase {
-    Writing,
-    Staging,
-    Completing,
-    Publishing,
-    Cleanup,
-    Completed,
-    Cancelled,
-}
-impl JobPhase {
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "writing" => Ok(Self::Writing),
-            "staging" => Ok(Self::Staging),
-            "completing" => Ok(Self::Completing),
-            "publishing" => Ok(Self::Publishing),
-            "cleanup" => Ok(Self::Cleanup),
-            "completed" => Ok(Self::Completed),
-            "cancelled" => Ok(Self::Cancelled),
-            _ => Err(JobFailure::InvalidJournal.error()),
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Writing => "writing",
-            Self::Staging => "staging",
-            Self::Completing => "completing",
-            Self::Publishing => "publishing",
-            Self::Cleanup => "cleanup",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
+pub use crate::job::{JobFailure, JobPhase};
+use crate::job::{is_running, lock, sql, sync_dir, valid_id};
 #[derive(Debug, Clone)]
 pub struct JobStatus {
     pub id: String,
@@ -150,34 +78,11 @@ pub(super) fn identity(m: &Metadata) -> String {
     )
 }
 
-fn sql(e: rusqlite::Error) -> Error {
-    let kind = if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
-        ErrorKind::ResourceLimit
-    } else {
-        ErrorKind::Unavailable
-    };
-    Error::new(kind, "access upload journal").with_source(e)
-}
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(io_error("sync job directory"))
-}
-fn valid_id(id: &str) -> bool {
-    id.len() == 20 && id.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 impl UploadJobs {
     /// Use a trusted, persistent directory on a filesystem with file locks.
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let path = root.as_ref();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .map_err(io_error("create job store"))?;
         Ok(Self {
-            root: path.canonicalize().map_err(io_error("resolve job store"))?,
+            root: crate::job::job_root(root.as_ref())?,
         })
     }
 
@@ -339,7 +244,7 @@ impl UploadJobs {
 
     pub fn status(&self, id: &str) -> Result<JobStatus> {
         let job = self.open(id)?;
-        let running = job.is_running()?;
+        let running = is_running(&job.dir)?;
         let (phase, pause_requested) = job.state()?;
         let confirmed_bytes = job
             .db
@@ -394,45 +299,17 @@ impl UploadJobs {
         ctx: &mut OperationContext<'_>,
     ) -> Result<ResumeReport> {
         let job = self.open(id)?;
-        let _lock = job.lock()?;
+        let _lock = lock(&job.dir)?;
         job.run(client, ctx)
     }
     pub fn cancel(&self, id: &str, client: &S3Client) -> Result<()> {
         let job = self.open(id)?;
-        let _lock = job.lock()?;
+        let _lock = lock(&job.dir)?;
         job.discard(client)
     }
 }
 
 impl Job {
-    fn is_running(&self) -> Result<bool> {
-        // Readers share a momentary probe and release it before SQLite I/O.
-        let file =
-            File::open(self.dir.join("worker.lock")).map_err(io_error("open upload lock"))?;
-        match file.try_lock_shared() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(std::fs::TryLockError::Error(e)) => Err(io_error("probe upload lock")(e)),
-        }
-    }
-
-    fn lock(&self) -> Result<File> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(self.dir.join("worker.lock"))
-            .map_err(io_error("open upload lock"))?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) if self.is_running()? => {
-                    return Err(JobFailure::Busy.error());
-                }
-                Err(std::fs::TryLockError::WouldBlock) => std::thread::yield_now(),
-                Err(std::fs::TryLockError::Error(e)) => return Err(io_error("lock upload job")(e)),
-            }
-        }
-    }
     fn state(&self) -> Result<(JobPhase, bool)> {
         let (phase, pause): (String, bool) = self
             .db

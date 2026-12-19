@@ -15,8 +15,7 @@ gaga cancel <job-id>
 
 The experimental [job API](../crates/gaga-app/src/s3/jobs.rs) and
 [CLI](../README.md#resume-an-existing-archive-upload) support
-`gaga upload --resumable`. The full checklist below also covers packing
-and recovery without a local journal, which remain open.
+`gaga upload --resumable`.
 
 - [x] Create a durable job after verifying the local archive. Save its
   identity, expected output, profile reference, embedded index and part size.
@@ -30,8 +29,30 @@ and recovery without a local journal, which remain open.
 - [x] Exercise [library failures](../crates/gaga-app/tests/upload.rs) and
   [process termination](../crates/gaga-cli/tests/upload.rs) against the
   loopback endpoint, including a killed worker and an expired upload ID.
-- [ ] Add local and direct S3 pack checkpoints, frozen inventory, Store and
-  Zstandard replay, and recovery from the staging key alone.
+
+## Second increment — local packing
+
+The [local job API](../crates/gaga-app/src/pack/jobs.rs) and
+[CLI](../README.md#resume-local-packing) support `gaga pack --resumable`
+with a local output path, including builds without AWS support.
+
+- [x] Freeze the inventory and keep the archive UUID, encoder settings,
+  completed entries, payload boundaries and durable output digest in SQLite.
+- [x] Verify the saved prefix, discard uncommitted output, rebuild index
+  pages from complete entries and compare replayed Store or Zstandard
+  bytes within an interrupted file.
+- [x] Verify the complete archive and optional index before publication.
+  Retry a missing sidecar without replacing either destination.
+- [x] Exercise [interruption and corruption](../crates/gaga-app/tests/pack_jobs.rs)
+  and [restart in a fresh process](../crates/gaga-cli/tests/pack_jobs.rs).
+
+## Remaining integration work
+
+The cross-cutting checklist below covers all job types, including direct
+packing to S3. The first two increments can be used separately today.
+
+- [ ] Combine packing checkpoints with multipart receipts for direct S3
+  output. Recover a missing final index from the staging key alone.
 - [ ] Exercise credential rotation and real disk exhaustion during resume.
   Current tests inject a damaged spool and use fresh clients on loopback.
 

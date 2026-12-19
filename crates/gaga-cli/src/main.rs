@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gaga_app::{
     ArchiveOptions, Compression, EntryKind, Error, ErrorKind, ExtractOptions, Limits,
-    OperationContext, PackOptions, Progress, Result,
+    OperationContext, PackJobs, PackOptions, Progress, Result,
 };
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -27,8 +27,7 @@ struct Cli {
     /// Limit the number of entries in the entire archive.
     #[arg(long, global = true)]
     max_entries: Option<u64>,
-    /// Private persistent workspace for resumable S3 uploads.
-    #[cfg(feature = "s3")]
+    /// Private persistent workspace for resumable jobs.
     #[arg(long, global = true)]
     jobs_dir: Option<PathBuf>,
     #[command(flatten)]
@@ -200,17 +199,13 @@ enum Command {
         #[arg(long)]
         indexes_only: bool,
     },
-    /// List persistent S3 upload jobs without contacting AWS.
-    #[cfg(feature = "s3")]
+    /// List persistent jobs without contacting AWS.
     Jobs,
-    /// Ask the current worker to pause at a part boundary.
-    #[cfg(feature = "s3")]
+    /// Ask the current worker to pause at a checkpoint.
     Pause { id: String },
-    /// Resume a recorded S3 upload with fresh credentials.
-    #[cfg(feature = "s3")]
+    /// Continue a recorded job.
     Resume { id: String },
-    /// Discard an idle multipart upload before archive completion.
-    #[cfg(feature = "s3")]
+    /// Discard an idle job before publication.
     Cancel { id: String },
     /// Upload an existing .gga and publish its embedded index beside it.
     #[cfg(feature = "s3")]
@@ -225,6 +220,9 @@ enum Command {
     },
     /// Archive a file or the contents of a directory.
     Pack {
+        /// Checkpoint local packing. Ctrl+C pauses the job.
+        #[arg(long)]
+        resumable: bool,
         source: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
@@ -344,8 +342,7 @@ fn send_transfer(
     )
 }
 
-#[cfg(feature = "s3")]
-fn job_store(root: Option<PathBuf>) -> Result<gaga_app::s3::UploadJobs> {
+fn job_root(root: Option<PathBuf>) -> Result<PathBuf> {
     let root = root
         .or_else(|| std::env::var_os("GAGA_JOBS_DIR").map(PathBuf::from))
         .or_else(|| {
@@ -354,13 +351,49 @@ fn job_store(root: Option<PathBuf>) -> Result<gaga_app::s3::UploadJobs> {
                 .map(|p| PathBuf::from(p).join(".local/state/gaga/jobs"))
         })
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unsupported,
-                "set --jobs-dir for persistent uploads",
-            )
-        })?;
-    gaga_app::s3::UploadJobs::new(root)
+        .ok_or_else(|| Error::new(ErrorKind::Unsupported, "set --jobs-dir for persistent jobs"))?;
+    Ok(root)
+}
+
+enum Store {
+    Pack(PackJobs),
+    #[cfg(feature = "s3")]
+    Upload(gaga_app::s3::UploadJobs),
+}
+
+fn job_store(root: Option<PathBuf>, id: &str) -> Result<Store> {
+    let root = job_root(root)?;
+    if PackJobs::is_pack_id(id) {
+        return Ok(Store::Pack(PackJobs::new(root)?));
+    }
+    #[cfg(feature = "s3")]
+    return Ok(Store::Upload(gaga_app::s3::UploadJobs::new(root)?));
+    #[cfg(not(feature = "s3"))]
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "expected a local pack job ID",
+    ))
+}
+
+fn resume_pack(
+    store: &PackJobs,
+    id: &str,
+    out: &mut impl Write,
+    json: bool,
+    ctx: &mut OperationContext<'_>,
+) -> Result<()> {
+    eprintln!("gaga: pack job {id}");
+    let result = store.resume(id, ctx)?;
+    emit(
+        out,
+        json,
+        json!({"id":id,"phase":"completed","entries":result.entries,
+            "archive_size":result.archive_size,"index_size":result.index_size}),
+        format_args!(
+            "Completed {id}, packed {} entries into {} bytes",
+            result.entries, result.archive_size
+        ),
+    )
 }
 
 #[cfg(feature = "s3")]
@@ -487,15 +520,34 @@ fn run(cli: Cli) -> Result<()> {
                 ctx.report(progress)
             })
         }
-        #[cfg(feature = "s3")]
         Command::Jobs => {
-            let store = job_store(cli.jobs_dir)?;
-            for status in store.list()? {
+            let root = job_root(cli.jobs_dir)?;
+            for status in PackJobs::new(&root)?.list()? {
                 let phase = status.phase.as_str();
                 emit(
                     &mut out,
                     cli.json,
-                    json!({"id":status.id,"phase":phase,"running":status.running,"pause_requested":status.pause_requested,
+                    json!({"kind":"pack","id":status.id,"phase":phase,"running":status.running,
+                    "pause_requested":status.pause_requested,"completed_entries":status.completed_entries,
+                    "total_entries":status.total_entries,"durable_bytes":status.durable_bytes}),
+                    format_args!(
+                        "{}  {}  {}  {}/{} entries, {} bytes",
+                        status.id,
+                        phase,
+                        if status.running { "running" } else { "idle" },
+                        status.completed_entries,
+                        status.total_entries,
+                        status.durable_bytes
+                    ),
+                )?;
+            }
+            #[cfg(feature = "s3")]
+            for status in gaga_app::s3::UploadJobs::new(root)?.list()? {
+                let phase = status.phase.as_str();
+                emit(
+                    &mut out,
+                    cli.json,
+                    json!({"kind":"upload","id":status.id,"phase":phase,"running":status.running,"pause_requested":status.pause_requested,
                     "confirmed_bytes":status.confirmed_bytes,"archive_bytes":status.archive_bytes}),
                     format_args!(
                         "{}  {}  {}  {}/{} bytes",
@@ -509,9 +561,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(feature = "s3")]
         Command::Pause { id } => {
-            job_store(cli.jobs_dir)?.pause(&id)?;
+            match job_store(cli.jobs_dir, &id)? {
+                Store::Pack(store) => store.pause(&id)?,
+                #[cfg(feature = "s3")]
+                Store::Upload(store) => store.pause(&id)?,
+            }
             emit(
                 &mut out,
                 cli.json,
@@ -519,11 +574,19 @@ fn run(cli: Cli) -> Result<()> {
                 format_args!("Pause requested for {id}"),
             )
         }
-        #[cfg(feature = "s3")]
         Command::Cancel { id } => {
-            let store = job_store(cli.jobs_dir)?;
-            store.cancel(&id, &job_client(&store, &id, &cli.aws)?)?;
-            let phase = store.status(&id)?.phase.as_str();
+            let phase = match job_store(cli.jobs_dir, &id)? {
+                Store::Pack(store) => {
+                    store.cancel(&id)?;
+                    store.status(&id)?.phase
+                }
+                #[cfg(feature = "s3")]
+                Store::Upload(store) => {
+                    store.cancel(&id, &job_client(&store, &id, &cli.aws)?)?;
+                    store.status(&id)?.phase
+                }
+            }
+            .as_str();
             emit(
                 &mut out,
                 cli.json,
@@ -531,18 +594,18 @@ fn run(cli: Cli) -> Result<()> {
                 format_args!("{id} {phase}"),
             )
         }
-        #[cfg(feature = "s3")]
-        Command::Resume { id } => {
-            let store = job_store(cli.jobs_dir)?;
-            resume_upload(
+        Command::Resume { id } => match job_store(cli.jobs_dir, &id)? {
+            Store::Pack(store) => resume_pack(&store, &id, &mut out, cli.json, &mut ctx),
+            #[cfg(feature = "s3")]
+            Store::Upload(store) => resume_upload(
                 &store,
                 &id,
                 &job_client(&store, &id, &cli.aws)?,
                 &mut out,
                 cli.json,
                 &mut ctx,
-            )
-        }
+            ),
+        },
         #[cfg(feature = "s3")]
         Command::Upload {
             resumable,
@@ -553,7 +616,7 @@ fn run(cli: Cli) -> Result<()> {
             require_local(&archive, "specify a local archive")?;
             let dest = destination.parse()?;
             if resumable {
-                let store = job_store(cli.jobs_dir)?;
+                let store = gaga_app::s3::UploadJobs::new(job_root(cli.jobs_dir)?)?;
                 let client = cli.aws.client()?;
                 let id = store.create_upload(
                     &client,
@@ -579,6 +642,7 @@ fn run(cli: Cli) -> Result<()> {
             send_transfer(job, transfer.dry_run, &mut out, cli.json, &mut ctx)
         }
         Command::Pack {
+            resumable,
             source,
             output,
             index,
@@ -594,6 +658,12 @@ fn run(cli: Cli) -> Result<()> {
             };
             #[cfg(feature = "s3")]
             if let Some(uri) = s3_uri(&output) {
+                if resumable {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "resumable pack requires a local destination",
+                    ));
+                }
                 let dest = gaga_app::s3::S3Uri::parse_object(uri)?;
                 let mut options = PackOptions::s3(source, dest);
                 options.compression = compression;
@@ -616,6 +686,11 @@ fn run(cli: Cli) -> Result<()> {
             options.max_inventory_bytes = max_inventory_bytes;
             options.limits = limits;
             options.compression = compression;
+            if resumable {
+                let jobs = PackJobs::new(job_root(cli.jobs_dir)?)?;
+                let id = jobs.create_pack(&options, &ctx)?;
+                return resume_pack(&jobs, &id, &mut out, cli.json, &mut ctx);
+            }
             let result = gaga_app::pack(&options, &mut ctx)?;
             emit(
                 &mut out,

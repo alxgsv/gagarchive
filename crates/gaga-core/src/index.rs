@@ -153,6 +153,33 @@ impl Fields<'_> {
         let original_size = self.u64()?;
         let content_digest = self.bytes()?;
         let path = self.path(size)?;
+        let entry = Entry {
+            path,
+            kind,
+            codec,
+            mode,
+            mtime_ns: (time != i64::MIN).then_some(time),
+            data_offset,
+            stored_size,
+            original_size,
+            content_digest,
+        };
+        entry.check_payload(end)?;
+        Ok(entry)
+    }
+}
+
+impl Entry {
+    pub(crate) fn check_payload(&self, end: u64) -> Result<()> {
+        let Self {
+            kind,
+            codec,
+            original_size,
+            stored_size,
+            data_offset,
+            content_digest,
+            ..
+        } = *self;
         if !(32..=end).contains(&data_offset)
             || stored_size > end - data_offset
             || original_size >= 1 << 61
@@ -175,17 +202,7 @@ impl Fields<'_> {
         } else if original_size == 0 {
             check_digest(&[], &content_digest, "verify empty file digest")?;
         }
-        Ok(Entry {
-            path,
-            kind,
-            codec,
-            mode,
-            mtime_ns: (time != i64::MIN).then_some(time),
-            data_offset,
-            stored_size,
-            original_size,
-            content_digest,
-        })
+        Ok(())
     }
 }
 

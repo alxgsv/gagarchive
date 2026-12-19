@@ -111,12 +111,60 @@ impl<W: Write, S: Read + Write + Seek> Writer<W, S> {
     /// Supply two distinct, empty, private scratch streams for pages and
     /// descriptors. Start the archive sink at byte zero. It only needs Write. Pass mutable
     /// references to keep ownership of the streams after finalization.
-    pub fn with_spools(
-        mut sink: W,
-        options: WriteOptions,
+    pub fn with_spools(sink: W, options: WriteOptions, pages: S, descriptors: S) -> Result<Self> {
+        let mut writer = Self::empty(sink, options, pages, descriptors)?;
+        let mut header = [0; 32];
+        header[..8].copy_from_slice(b"GAGARCH\0");
+        header[8] = 1;
+        header[16..].copy_from_slice(&writer.id);
+        writer
+            .sink
+            .write_all(&header)
+            .map_err(io_error("write archive header"))?;
+        Ok(writer)
+    }
+
+    /// Rebuild the index for an existing header and complete payloads.
+    /// The caller must verify the stored bytes, supply their original entries
+    /// in order and position the sink at `end` before appending. No prefix
+    /// bytes are written. Both index scratch streams must be empty.
+    pub fn with_payload_prefix(
+        sink: W,
+        mut options: WriteOptions,
         pages: S,
         descriptors: S,
+        header: &[u8; 32],
+        end: u64,
+        entries: impl IntoIterator<Item = Result<Entry>>,
     ) -> Result<Self> {
+        let id = crate::index::archive_id(header)?;
+        if options.archive_id.is_some_and(|expected| expected != id) {
+            return Err(malformed("check prefix archive UUID"));
+        }
+        options.archive_id = Some(id);
+        let mut writer = Self::empty(sink, options, pages, descriptors)?;
+        for row in entries {
+            let entry = row?;
+            if entry.data_offset != writer.position.archive_offset {
+                return Err(malformed("check prefix continuity"));
+            }
+            entry.check_payload(end)?;
+            writer.validate(
+                &entry.path,
+                EntryMetadata {
+                    mode: entry.mode,
+                    mtime_ns: entry.mtime_ns,
+                },
+            )?;
+            writer.record(&entry)?;
+        }
+        if writer.position.archive_offset != end {
+            return Err(malformed("check prefix end"));
+        }
+        Ok(writer)
+    }
+
+    fn empty(sink: W, options: WriteOptions, pages: S, descriptors: S) -> Result<Self> {
         if !(1..=1 << 20).contains(&options.page_size) {
             return Err(malformed("check page size target"));
         }
@@ -131,12 +179,6 @@ impl<W: Write, S: Read + Write + Seek> Writer<W, S> {
             None => new_archive_id()?,
         };
         let spool = Spool::new(pages, descriptors, options.page_size)?;
-        let mut header = [0; 32];
-        header[..8].copy_from_slice(b"GAGARCH\0");
-        header[8] = 1;
-        header[16..].copy_from_slice(&id);
-        sink.write_all(&header)
-            .map_err(io_error("write archive header"))?;
         Ok(Self {
             sink,
             id,
@@ -216,6 +258,35 @@ impl<W: Write, S: Read + Write + Seek> Writer<W, S> {
         let ready = self.ready();
         self.failed = true;
         ready?;
+        self.validate(path, metadata)?;
+        let mut entry = Entry {
+            path: path.to_owned(),
+            kind: EntryKind::Directory,
+            codec,
+            mode: metadata.mode,
+            mtime_ns: metadata.mtime_ns,
+            data_offset: self.position.archive_offset,
+            stored_size: 0,
+            original_size: 0,
+            content_digest: [0; 32],
+        };
+        if let Some(input) = input {
+            entry.kind = EntryKind::File;
+            encode::file(
+                input,
+                &mut self.sink,
+                &mut entry,
+                self.options.zstd_level,
+                &mut self.encoder,
+                &*self.cancel,
+            )?;
+        }
+        self.record(&entry)?;
+        self.failed = false;
+        Ok(entry)
+    }
+
+    fn validate(&mut self, path: &str, metadata: EntryMetadata) -> Result<()> {
         check_path(path)?;
         if path <= self.previous.as_str() {
             return Err(malformed("check strict archive path order"));
@@ -238,37 +309,19 @@ impl<W: Write, S: Read + Write + Seek> Writer<W, S> {
         {
             return Err(malformed("check parent directory"));
         }
-        let mut entry = Entry {
-            path: path.to_owned(),
-            kind: EntryKind::Directory,
-            codec,
-            mode: metadata.mode,
-            mtime_ns: metadata.mtime_ns,
-            data_offset: self.position.archive_offset,
-            stored_size: 0,
-            original_size: 0,
-            content_digest: [0; 32],
-        };
-        if let Some(input) = input {
-            entry.kind = EntryKind::File;
-            encode::file(
-                input,
-                &mut self.sink,
-                &mut entry,
-                self.options.zstd_level,
-                &mut self.encoder,
-                &*self.cancel,
-            )?;
-        } else {
-            self.directory_ends.insert(format!("{path}0"));
+        Ok(())
+    }
+
+    fn record(&mut self, entry: &Entry) -> Result<()> {
+        if entry.kind == EntryKind::Directory {
+            self.directory_ends.insert(format!("{}0", entry.path));
         }
-        self.spool.push(&entry)?;
+        self.spool.push(entry)?;
         self.position = self
             .spool
             .position(add_size(self.position.archive_offset, entry.stored_size)?);
         self.previous.clone_from(&entry.path);
-        self.failed = false;
-        Ok(entry)
+        Ok(())
     }
 
     /// Complete and flush the archive. No output is published by the library.
