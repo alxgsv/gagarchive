@@ -30,6 +30,10 @@ unsafe_code = "forbid"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSColor", "NSColorSpace", "NSImage", "NSImageRep", "NSWorkspace", "objc2-uniform-type-identifiers"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSApplication", "NSColor", "NSColorSpace", "NSControl", "NSDockTile",
+    "NSImage", "NSImageRep", "NSImageView", "NSResponder", "NSView",
+    "NSWorkspace", "objc2-uniform-type-identifiers",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSData"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["UTType"] }

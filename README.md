@@ -1,4 +1,7 @@
-# Gagarchive
+<h1 align="center">
+  <img src="docs/iceberg.svg" alt="" width="656"><br>
+  Gagarchive
+</h1>
 
 Gagarchive is a proposed format for finding files in long-term storage
 when you remember only part of a name or path. Store immutable `.gga`
