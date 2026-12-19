@@ -14,6 +14,7 @@ support local archives on Unix and remote reads over
 Experimental [direct S3 writes](#storing-archives-in-amazon-s3) are available.
 Follow the [AWS setup guide](docs/aws-setup.md) to create a private bucket,
 sign in and verify your first backup.
+Python programs can use both APIs through the [bindings](python/README.md).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust

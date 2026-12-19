@@ -136,3 +136,43 @@ bytes and verify the complete archive. See the [streaming measurements](plan/03-
 
 Change the generator before updating vectors. Run it without `--check`
 to regenerate the files and review the manifest and binary changes together.
+
+## Python bindings
+
+[python](python/README.md) is a separate Cargo workspace with its own
+lockfile, so building the Rust crates needs no Python. It produces two wheels
+from one crate. `gagarchive` has the default features. `gagarchive-s3`, defined
+in [python/s3](python/s3/pyproject.toml), adds S3 and replaces the native
+module of the first one when both are installed. Their versions come from
+`python/Cargo.toml`. Update the pins in both `pyproject.toml` files with it.
+
+The bindings add no operations of their own. Change `gaga-core` or `gaga-app`
+first, then bind the result. Update the
+[type stubs](python/gagarchive/_native.pyi) with every change.
+
+Run these commands from `python/`. The tests use the installed wheel, a small
+[Rust helper](python/interop/src/main.rs) and the loopback fixtures above.
+They refuse to run against the source directory or with `gaga` on `PATH`.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install maturin mypy pytest
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p gaga-python --features s3 -- -D warnings
+.venv/bin/maturin build --locked --out dist
+(cd s3 && ../.venv/bin/maturin build --locked --out ../dist)
+cargo build --locked -p gaga-python-interop
+.venv/bin/pip install --force-reinstall dist/*.whl
+.venv/bin/mypy
+.venv/bin/stubtest gagarchive
+.venv/bin/pytest
+```
+
+Tests of S3 are skipped without `gagarchive-s3`. Run `pytest` in an
+environment with only `gagarchive` as well. It also runs the code in the
+[README](python/README.md) and the [example](python/examples/write.py).
+
+Keep shared dependencies in step with the root lockfile. A packing job
+resumes only with the Zstandard version that started it. Compare release
+builds with the [benchmark](python/tests/bench.py), which reports the
+[overhead](plan/13-python.md#overhead).

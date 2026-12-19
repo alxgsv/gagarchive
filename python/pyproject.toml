@@ -1,0 +1,41 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "gagarchive"
+description = "Read and write Gagarchive files and pack directories"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+# Both packages take their version from Cargo.toml. Update the pin with it.
+s3 = ["gagarchive-s3==0.1.0"]
+
+[dependency-groups]
+dev = ["maturin>=1.9,<2", "mypy>=1.18", "pytest>=8"]
+
+[tool.maturin]
+module-name = "gagarchive._native"
+python-packages = ["gagarchive"]
+
+[tool.mypy]
+strict = true
+files = ["gagarchive", "s3/gagarchive_s3", "tests"]
+mypy_path = "tests"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Some tests pack hundreds of megabytes. Keep only what a failure left.
+tmp_path_retention_policy = "failed"
+
+[tool.ruff]
+line-length = 100

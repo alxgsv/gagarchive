@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "gagarchive-s3"
+description = "Amazon S3 support for gagarchive"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+# Both packages take their version from ../Cargo.toml. Update the pin with it.
+dependencies = ["gagarchive==0.1.0"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+]
+
+[tool.maturin]
+manifest-path = "../Cargo.toml"
+features = ["s3"]
+module-name = "gagarchive_s3._native"
+python-source = "."
+python-packages = ["gagarchive_s3"]
