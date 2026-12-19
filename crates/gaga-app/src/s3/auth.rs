@@ -97,7 +97,7 @@ pub(super) fn request_error<E: ProvideErrorMetadata + StdError + 'static>(
 
 // Keep the SDK executor alive for response streams. No identity, settings or
 // credentials are shared here. All clients own their own SDK configuration.
-pub(super) fn run<T: Send>(future: impl Future<Output = Result<T>> + Send) -> Result<T> {
+pub(super) fn run<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     let rt = RUNTIME
         .get_or_init(|| {

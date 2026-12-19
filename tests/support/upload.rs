@@ -22,6 +22,14 @@ pub struct State {
     pub conflict: Option<String>,
     pub check_closed: Option<std::path::PathBuf>,
     pub bad_checksum: bool,
+    pub part_barrier: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub lose_part: Option<usize>,
+    pub accepted: Vec<(String, usize)>,
+    pub expired: bool,
+    pub missing_bucket: bool,
+    pub deny_cleanup: bool,
+    pub deny_index_head: bool,
+    pub forget_first: bool,
     pub lose_response: Option<String>,
     pub fail_stage_head: bool,
     pub race: bool,
@@ -111,8 +119,16 @@ impl State {
         let mut send = |status: u16, headers: &str, xml: &str, size: usize| {
             write!(stream,"HTTP/1.1 {status} Response\r\nContent-Length: {size}\r\nConnection: close\r\n{headers}\r\n{xml}").unwrap();
         };
+        if self.missing_bucket && query.contains("uploadId=") && matches!(method, "DELETE" | "GET")
+        {
+            let xml = "<Error><Code>NoSuchBucket</Code></Error>";
+            return send(404, "", xml, xml.len());
+        }
         match method {
             "HEAD" => {
+                if self.deny_index_head && key.ends_with(".ggi") {
+                    return send(403, "", "", 0);
+                }
                 if self.fail_stage_head && key.ends_with("/index.stage") {
                     return send(403, "", "", 0);
                 }
@@ -139,6 +155,35 @@ impl State {
                 let xml = "<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>";
                 send(200, "", xml, xml.len());
             }
+            "GET" if query.contains("uploadId=fixture") => {
+                if self.expired || !self.pending.contains_key(key) {
+                    let xml = "<Error><Code>NoSuchUpload</Code></Error>";
+                    return send(404, "", xml, xml.len());
+                }
+                let start = query
+                    .split('&')
+                    .find_map(|s| s.strip_prefix("part-number-marker="))
+                    .map_or(0, |v| v.parse::<usize>().unwrap());
+                if self.forget_first && key.ends_with(".gga") {
+                    self.pending.get_mut(key).unwrap().parts.remove(&1);
+                    self.forget_first = false;
+                }
+                let mut parts = self.pending[key].parts.range((start + 1)..);
+                let mut xml = "<ListPartsResult>".to_string();
+                if let Some((&n, data)) = parts.next() {
+                    xml += &format!(
+                        "<Part><PartNumber>{n}</PartNumber><ETag>\"p{n}\"</ETag><ChecksumSHA256>{}</ChecksumSHA256><Size>{}</Size></Part>",
+                        BASE64_STANDARD.encode(Sha256::digest(data)),
+                        data.len()
+                    );
+                    xml += &format!("<NextPartNumberMarker>{n}</NextPartNumberMarker>");
+                }
+                xml += &format!(
+                    "<IsTruncated>{}</IsTruncated></ListPartsResult>",
+                    parts.next().is_some()
+                );
+                send(200, "", &xml, xml.len());
+            }
             "PUT" => {
                 assert!(query.contains("uploadId=fixture"));
                 let n = query
@@ -150,6 +195,16 @@ impl State {
                 let digest = BASE64_STANDARD.encode(Sha256::digest(&body));
                 assert_eq!(h["x-amz-checksum-sha256"], digest);
                 self.pending.get_mut(key).unwrap().parts.insert(n, body);
+                self.accepted.push((key.into(), n));
+                if let Some((ready, release)) = self.part_barrier.take() {
+                    ready.send(()).unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(20));
+                    return;
+                }
+                if self.lose_part == Some(n) {
+                    self.lose_part = None;
+                    return;
+                }
                 let checksum = if self.bad_checksum { "bad" } else { &digest };
                 send(
                     200,
@@ -218,6 +273,9 @@ impl State {
                 if query.contains("uploadId=") {
                     self.pending.remove(key);
                 } else {
+                    if self.deny_cleanup {
+                        return send(403, "", "", 0);
+                    }
                     if let Some(dir) = &self.check_closed {
                         assert_workspace_closed(dir);
                     }

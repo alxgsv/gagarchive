@@ -475,3 +475,320 @@ fn destination_and_part_limits_precede_source_access() -> Result<()> {
     }
     Ok(())
 }
+
+fn resumable(
+    root: &tempfile::TempDir,
+    server: &Server,
+    bytes: usize,
+) -> Result<(UploadJobs, String)> {
+    let file = root.path().join("input.gga");
+    let mut writer =
+        gaga_core::Writer::new(std::fs::File::create(&file).unwrap(), Default::default())?;
+    writer.add_file("a", Default::default(), Codec::Store, &vec![5; bytes][..])?;
+    writer.finish()?;
+    let store = UploadJobs::new(root.path())?;
+    let id = store.create_upload(
+        &client(server),
+        file,
+        "s3://photos/job.gga".parse()?,
+        UploadJobOptions {
+            part_bytes: Some(5 << 20),
+            aws: AwsOptions {
+                profile: Some("corp".into()),
+                region: None,
+            },
+            ..Default::default()
+        },
+        &OperationContext::new(&mut |_| {}),
+    )?;
+    Ok((store, id))
+}
+
+#[test]
+fn journal_reopens_after_lost_part_and_reconciles_every_page() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (store, id) = resumable(&root, &server, 10 << 20)?;
+    server.state.lock().unwrap().lose_part = Some(2);
+    let mut ignore = |_| {};
+    let mut ctx = OperationContext::new(&mut ignore);
+    assert!(store.resume(&id, &client(&server), &mut ctx).is_err());
+    let jobs = UploadJobs::new(root.path())?;
+    let status = jobs.list()?.pop().unwrap();
+    assert_eq!(status.id, id);
+    assert_eq!(status.aws.profile.as_deref(), Some("corp"));
+    assert_eq!(status.confirmed_bytes, 5 << 20);
+    let stats = jobs.resume(&id, &client(&server), &mut ctx)?;
+    assert_eq!(stats.reused_bytes, 5 << 20);
+    assert_eq!(stats.source_bytes_read, status.archive_bytes - (10 << 20));
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Completed);
+    assert_eq!(jobs.resume(&id, &client(&server), &mut ctx)?.sent_bytes, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state
+            .accepted
+            .iter()
+            .filter(|(key, _)| key == "job.gga")
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>(),
+        [1, 2, 2, 3]
+    );
+    assert_eq!(
+        state.events.iter().filter(|s| *s == "GET job.gga").count(),
+        2
+    );
+    Reader::open_pair(
+        &state.objects["job.gga"].data[..],
+        &state.objects["job.ggi"].data[..],
+        Default::default(),
+    )?
+    .verify()
+}
+
+#[test]
+fn job_lock_pause_source_change_and_explicit_cancel() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (store, id) = resumable(&root, &server, 6 << 20)?;
+    let client = client(&server);
+    let mut stop = |_: Progress| {
+        assert!(store.status(&id).unwrap().running);
+        let err = store
+            .resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .unwrap_err();
+        assert_eq!(JobFailure::from_error(&err), Some(JobFailure::Busy));
+        store.pause(&id).unwrap();
+    };
+    let err = store
+        .resume(&id, &client, &mut OperationContext::new(&mut stop))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    assert!(store.status(&id)?.pause_requested);
+    std::fs::write(root.path().join("input.gga"), b"changed").unwrap();
+    let err = store
+        .resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SourceChanged);
+    store.cancel(&id, &client)?;
+    store.cancel(&id, &client)?;
+    assert_eq!(store.status(&id)?.phase, JobPhase::Cancelled);
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.is_empty());
+    assert!(state.events.contains(&"DELETE job.gga".into()));
+    Ok(())
+}
+
+#[test]
+fn resume_after_ambiguous_commit_never_needs_original_archive() -> Result<()> {
+    for lost in ["job.gga", "job.ggi"] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let (jobs, id) = resumable(&root, &server, 10)?;
+        server.state.lock().unwrap().lose_response = Some(lost.into());
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        assert!(jobs.resume(&id, &client(&server), &mut ctx).is_err());
+        let err = jobs.cancel(&id, &client(&server)).unwrap_err();
+        assert_eq!(JobFailure::from_error(&err), Some(JobFailure::Published));
+        std::fs::remove_file(root.path().join("input.gga")).unwrap();
+        let stats = jobs.resume(&id, &client(&server), &mut ctx)?;
+        assert_eq!(stats.source_bytes_read, 0);
+        assert_eq!(jobs.status(&id)?.phase, JobPhase::Completed);
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.objects.len(), 2);
+        assert_eq!(
+            state
+                .accepted
+                .iter()
+                .filter(|(k, _)| k == "job.gga")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .accepted
+                .iter()
+                .filter(|(k, _)| k == "job.ggi")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_multipart_or_truncated_spool_fails_closed() -> Result<()> {
+    for expired in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let (store, id) = resumable(&root, &server, 10)?;
+        server.state.lock().unwrap().lose_part = Some(1);
+        let mut ignore = |_| {};
+        let mut ctx = OperationContext::new(&mut ignore);
+        assert!(store.resume(&id, &client(&server), &mut ctx).is_err());
+        if expired {
+            server.state.lock().unwrap().expired = true;
+        } else {
+            std::fs::write(
+                root.path().join(format!(".gaga-upload-{id}/part")),
+                b"short",
+            )
+            .unwrap();
+        }
+        let err = store.resume(&id, &client(&server), &mut ctx).unwrap_err();
+        if expired {
+            assert_eq!(
+                JobFailure::from_error(&err),
+                Some(JobFailure::MissingUpload)
+            );
+        } else {
+            assert_eq!(err.kind(), ErrorKind::Integrity);
+        }
+        assert!(server.state.lock().unwrap().objects.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn status_readers_do_not_look_like_workers() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (jobs, id) = resumable(&root, &server, 32)?;
+    let reader =
+        std::fs::File::open(root.path().join(format!(".gaga-upload-{id}/worker.lock"))).unwrap();
+    reader.lock_shared().unwrap();
+    assert!(!jobs.status(&id)?.running);
+    assert!(!jobs.list()?[0].running);
+    Ok(())
+}
+
+#[test]
+fn only_a_confirmed_foreign_412_allows_discard_after_completion_started() -> Result<()> {
+    for (race, matching) in [(false, false), (true, false), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::start();
+        let (jobs, id) = resumable(&root, &server, 32)?;
+        {
+            let mut state = server.state.lock().unwrap();
+            state.conflict = Some("job.gga".into());
+            state.race = race;
+            state.matching_conflict = matching;
+        }
+        let client = client(&server);
+        assert!(
+            jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+                .is_err()
+        );
+        if race || matching {
+            assert_eq!(jobs.status(&id)?.phase, JobPhase::Completing);
+            assert_eq!(
+                JobFailure::from_error(&jobs.cancel(&id, &client).unwrap_err()),
+                Some(JobFailure::Published)
+            );
+        } else {
+            jobs.cancel(&id, &client)?;
+            assert_eq!(jobs.status(&id)?.phase, JobPhase::Cancelled);
+            let state = server.state.lock().unwrap();
+            assert!(state.events.contains(&"DELETE job.gga".into()));
+            assert_eq!(state.objects.len(), 1);
+            assert!(state.objects["job.gga"].headers.contains("different"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_bucket_is_not_a_missing_or_aborted_upload() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (jobs, id) = resumable(&root, &server, 32)?;
+    let client = client(&server);
+    server.state.lock().unwrap().lose_part = Some(1);
+    assert!(
+        jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .is_err()
+    );
+    server.state.lock().unwrap().missing_bucket = true;
+    let err = jobs
+        .resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+        .unwrap_err();
+    assert_ne!(
+        JobFailure::from_error(&err),
+        Some(JobFailure::MissingUpload)
+    );
+    assert!(jobs.cancel(&id, &client).is_err());
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Writing);
+    Ok(())
+}
+
+#[test]
+fn interrupted_cleanup_never_regresses_to_publishing() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (jobs, id) = resumable(&root, &server, 32)?;
+    let client = client(&server);
+    server.state.lock().unwrap().deny_cleanup = true;
+    assert!(
+        jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .is_err()
+    );
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Cleanup);
+    server.state.lock().unwrap().deny_index_head = true;
+    assert!(
+        jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .is_err()
+    );
+    assert_eq!(jobs.status(&id)?.phase, JobPhase::Cleanup);
+    Ok(())
+}
+
+#[test]
+fn journal_insert_failure_releases_untracked_part() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (jobs, id) = resumable(&root, &server, 32)?;
+    let dir = root.path().join(format!(".gaga-upload-{id}"));
+    let db = rusqlite::Connection::open(dir.join("job.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON parts BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    let client = client(&server);
+    assert!(
+        jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .is_err()
+    );
+    assert!(!dir.join("part").exists());
+    db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))?;
+    Ok(())
+}
+
+#[test]
+fn missing_earlier_part_and_pending_later_part_both_recover() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let (jobs, id) = resumable(&root, &server, 6 << 20)?;
+    let client = client(&server);
+    server.state.lock().unwrap().lose_part = Some(2);
+    assert!(
+        jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))
+            .is_err()
+    );
+    server.state.lock().unwrap().forget_first = true;
+    let report = jobs.resume(&id, &client, &mut OperationContext::new(&mut |_| {}))?;
+    assert_eq!(report.source_bytes_read, 5 << 20);
+    assert_eq!(report.reused_bytes, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.objects["job.gga"].data,
+        std::fs::read(root.path().join("input.gga")).unwrap()
+    );
+    assert_eq!(
+        state
+            .accepted
+            .iter()
+            .filter(|(key, _)| key == "job.gga")
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>(),
+        [1, 2, 2, 1]
+    );
+    Ok(())
+}

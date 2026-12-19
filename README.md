@@ -353,8 +353,10 @@ remains `ErrorKind::NotFound`. For direct Format API use, pass the opened
 
 ## Storing archives in Amazon S3
 
-**Experimental.** Keep your original files. Interrupted transfers cannot
-yet resume. Use a private test bucket and review the plan before uploading.
+**Experimental.** Keep your original files. Use a private test bucket and
+review the plan before uploading. For an existing local archive, opt in to
+[resumable uploads](#resume-an-existing-archive-upload). Direct packing
+still requires restarting after an interruption.
 
 ```sh
 gaga pack ./photos -o s3://my-archive/archives/photos.2024.gga --dry-run
@@ -412,12 +414,55 @@ public ACL. Bucket policies still apply.
    leaves the outcome uncertain. The client disables automatic retries of
    completion requests and keeps recovery files when ownership is unclear.
    The two objects become visible separately.
-3. On success the uploader removes the staging copy and local job.
-   If staging or archive completion is uncertain, or final publication fails, inspect
-   the reported job directory and staging key. Keep the local `pending`
-   file and `index.stage`. Check the archive identity before attempting
-   recovery. Automatic recovery is planned in [step 08](plan/08-resumability.md).
-   A crash can also leave incomplete multipart uploads in the bucket.
+3. On success the uploader removes the staging copy and temporary data.
+   For a one-shot transfer with uncertain publication, inspect the reported
+   job directory and staging key. Keep the local `pending` file and
+   `index.stage`. Check the archive identity before attempting manual
+   recovery. A crash can leave incomplete multipart uploads in the bucket.
+
+### Resume an existing archive upload
+
+Use `--resumable` when starting an upload of a local `.gga`. Choose a
+private, persistent jobs directory on a filesystem that supports file locks.
+The default is `$HOME/.local/state/gaga/jobs`. Override it consistently with
+`GAGA_JOBS_DIR` or `--jobs-dir`. This directory holds a SQLite journal,
+the embedded index and up to one part awaiting confirmation. The job
+records its profile and region. Credentials come from the SDK on each run.
+
+```sh
+gaga upload ./photos.gga s3://my-archive/archives/ --resumable --progress
+gaga jobs --json
+gaga pause <job-id>
+gaga resume <job-id> --progress
+```
+
+The initial local verification must finish before the CLI prints a job ID.
+Once you have the ID, Ctrl+C stops the worker and preserves the job. From
+another terminal, `pause` requests a stop at a part boundary. Use `jobs`
+to see the current phase and confirmed archive bytes, even when offline.
+Only one worker can resume a given job at a time. Keep the source archive
+unchanged and in place until the transfer completes.
+
+On resume the client checks [all pages of ListParts](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html).
+Allow `s3:ListMultipartUploadParts` in addition to the permissions above.
+It reuses parts matching the recorded size, checksum and ETag. If the
+worker died before recording a receipt, it sends the saved bytes again
+under the same part number. If S3 has removed the multipart upload, start
+a new job. A lost completion response triggers an identity, size and
+checksum check before the client continues with the missing publication.
+
+Use `gaga cancel <job-id>` to discard an idle upload before archive
+completion starts. A confirmed conflict with another writer also allows
+cancellation. If completion is uncertain, resume the job to protect the
+recoverable index. Published archives are never deleted. Terminal jobs
+retain their journal and appear in `jobs`. Resuming a completed job sends
+no data. Keep the journal private, as it contains local paths and S3 keys.
+
+The [Rust job API](crates/gaga-app/src/s3/jobs.rs) exposes
+`UploadJobs::create_upload`, `list`, `status`, `pause`, `resume` and `cancel`.
+Supply an S3 client on each run and use `OperationContext` for progress.
+The [step 08 plan](plan/08-resumability.md) tracks remaining work, including
+recovery after loss of the local journal.
 
 ### Upload from Rust
 

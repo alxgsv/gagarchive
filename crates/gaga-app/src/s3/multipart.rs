@@ -110,7 +110,7 @@ pub(super) struct Multipart<'a> {
     offset: u64,
     receipts: Vec<PartReceipt>,
     failure: Option<Error>,
-    completed: bool,
+    abort_on_drop: bool,
     metadata: HashMap<String, String>,
     class: StorageClass,
 }
@@ -132,28 +132,25 @@ impl<'a> Multipart<'a> {
         class: StorageClass,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
-        token.check()?;
-        let response = run(async {
-            client
-                .create_multipart_upload()
-                .bucket(object.bucket())
-                .key(object.key())
-                .storage_class(class.clone())
-                .set_metadata(Some(metadata.clone()))
-                .checksum_algorithm(ChecksumAlgorithm::Sha256)
-                .send()
-                .await
-                .map_err(sdk_error)
-        })?;
-        let upload_id = response
-            .upload_id
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| unavailable("missing S3 multipart upload ID"))?;
-        Ok(Self {
+        let mut upload = Self::new(client, object, token, work, part_bytes, class, metadata);
+        upload.initiate()?;
+        Ok(upload)
+    }
+
+    pub fn new(
+        client: &'a Client,
+        object: &'a S3Uri,
+        token: &'a CancellationToken,
+        work: &'a Path,
+        part_bytes: u64,
+        class: StorageClass,
+        metadata: HashMap<String, String>,
+    ) -> Self {
+        Self {
             client,
             object,
             token,
-            upload_id,
+            upload_id: String::new(),
             work,
             window: Window::new(part_bytes),
             file: None,
@@ -161,10 +158,54 @@ impl<'a> Multipart<'a> {
             offset: 0,
             receipts: Vec::new(),
             failure: None,
-            completed: false,
+            abort_on_drop: false,
             metadata,
             class,
-        })
+        }
+    }
+
+    pub fn initiate(&mut self) -> Result<&str> {
+        self.token.check()?;
+        let response = run(async {
+            self.client
+                .create_multipart_upload()
+                .bucket(self.object.bucket())
+                .key(self.object.key())
+                .storage_class(self.class.clone())
+                .set_metadata(Some(self.metadata.clone()))
+                .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                .send()
+                .await
+                .map_err(sdk_error)
+        })?;
+        self.upload_id = response
+            .upload_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| unavailable("missing S3 multipart upload ID"))?;
+        self.abort_on_drop = true;
+        Ok(&self.upload_id)
+    }
+
+    // A journaled upload survives the loss of a worker. Only explicit
+    // cancellation aborts its upload ID.
+    pub fn attach(&mut self, id: String) {
+        self.upload_id = id;
+        self.abort_on_drop = false;
+    }
+
+    pub fn record(&mut self, part: PartReceipt) -> Result<()> {
+        if part.number != self.receipts.len() as i32 + 1
+            || part.range.start != self.offset
+            || part.range.is_empty()
+        {
+            return Err(Error::new(
+                ErrorKind::Integrity,
+                "check consecutive S3 receipts",
+            ));
+        }
+        self.offset = part.range.end;
+        self.receipts.push(part);
+        Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<usize> {
@@ -198,10 +239,30 @@ impl<'a> Multipart<'a> {
             return Err(limit("too many S3 parts"));
         }
         let sha256: [u8; 32] = self.digest.finalize_reset().into();
-        let encoded = BASE64_STANDARD.encode(sha256);
         let length = self.window.buffered;
+        let etag = self.send_part(file.path(), number, length, sha256)?;
+        self.record(PartReceipt {
+            number,
+            range: self.offset..self.offset + length,
+            sha256,
+            etag,
+        })?;
+        file.close().map_err(io_error("remove S3 part"))?;
+        self.window.release();
+        Ok(())
+    }
+
+    pub fn send_part(
+        &self,
+        path: &Path,
+        number: i32,
+        length: u64,
+        sha256: [u8; 32],
+    ) -> Result<String> {
+        self.token.check()?;
+        let encoded = BASE64_STANDARD.encode(sha256);
         let result = run(async {
-            let body = ByteStream::from_path(file.path())
+            let body = ByteStream::from_path(path)
                 .await
                 .map_err(|_| unavailable("open S3 part"))?;
             // Large parts can outlast the short timeout for range requests.
@@ -239,16 +300,7 @@ impl<'a> Multipart<'a> {
             .e_tag
             .filter(|s| !s.is_empty())
             .ok_or_else(|| unavailable("missing S3 part ETag"))?;
-        self.receipts.push(PartReceipt {
-            number,
-            range: self.offset..self.offset + length,
-            sha256,
-            etag,
-        });
-        self.offset += length;
-        file.close().map_err(io_error("remove S3 part"))?;
-        self.window.release();
-        Ok(())
+        Ok(etag)
     }
 
     /// Restore a typed SDK or cancellation error wrapped by std::io::Write.
@@ -314,7 +366,7 @@ impl<'a> Multipart<'a> {
                     }
                 })
         })?;
-        self.completed = true;
+        self.abort_on_drop = false;
         let etag = output
             .e_tag
             .filter(|s| !s.is_empty())
@@ -371,7 +423,7 @@ impl Write for Multipart<'_> {
 
 impl Drop for Multipart<'_> {
     fn drop(&mut self) {
-        if !self.completed {
+        if self.abort_on_drop {
             let _ = run(async {
                 self.client
                     .abort_multipart_upload()

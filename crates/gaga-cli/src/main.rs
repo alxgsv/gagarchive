@@ -27,6 +27,10 @@ struct Cli {
     /// Limit the number of entries in the entire archive.
     #[arg(long, global = true)]
     max_entries: Option<u64>,
+    /// Private persistent workspace for resumable S3 uploads.
+    #[cfg(feature = "s3")]
+    #[arg(long, global = true)]
+    jobs_dir: Option<PathBuf>,
     #[command(flatten)]
     aws: Aws,
     #[command(subcommand)]
@@ -196,9 +200,24 @@ enum Command {
         #[arg(long)]
         indexes_only: bool,
     },
+    /// List persistent S3 upload jobs without contacting AWS.
+    #[cfg(feature = "s3")]
+    Jobs,
+    /// Ask the current worker to pause at a part boundary.
+    #[cfg(feature = "s3")]
+    Pause { id: String },
+    /// Resume a recorded S3 upload with fresh credentials.
+    #[cfg(feature = "s3")]
+    Resume { id: String },
+    /// Discard an idle multipart upload before archive completion.
+    #[cfg(feature = "s3")]
+    Cancel { id: String },
     /// Upload an existing .gga and publish its embedded index beside it.
     #[cfg(feature = "s3")]
     Upload {
+        /// Record the job in the persistent jobs directory. Ctrl+C pauses it.
+        #[arg(long,conflicts_with_all=["dry_run","work_dir"])]
+        resumable: bool,
         archive: PathBuf,
         destination: String,
         #[command(flatten)]
@@ -325,6 +344,64 @@ fn send_transfer(
     )
 }
 
+#[cfg(feature = "s3")]
+fn job_store(root: Option<PathBuf>) -> Result<gaga_app::s3::UploadJobs> {
+    let root = root
+        .or_else(|| std::env::var_os("GAGA_JOBS_DIR").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(p).join(".local/state/gaga/jobs"))
+        })
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "set --jobs-dir for persistent uploads",
+            )
+        })?;
+    gaga_app::s3::UploadJobs::new(root)
+}
+
+#[cfg(feature = "s3")]
+fn job_client(
+    store: &gaga_app::s3::UploadJobs,
+    id: &str,
+    aws: &Aws,
+) -> Result<gaga_app::s3::S3Client> {
+    let mut saved = store.status(id)?.aws;
+    if aws.profile.is_some() {
+        saved.profile = aws.profile.clone();
+    }
+    if aws.region.is_some() {
+        saved.region = aws.region.clone();
+    }
+    gaga_app::s3::S3Client::new(saved)
+}
+
+#[cfg(feature = "s3")]
+fn resume_upload(
+    store: &gaga_app::s3::UploadJobs,
+    id: &str,
+    client: &gaga_app::s3::S3Client,
+    out: &mut impl Write,
+    json: bool,
+    ctx: &mut OperationContext<'_>,
+) -> Result<()> {
+    eprintln!("gaga: upload job {id}");
+    let stats = store.resume(id, client, ctx)?;
+    emit(
+        out,
+        json,
+        json!({"id":id,"phase":"completed","sent_bytes":stats.sent_bytes,
+        "reused_bytes":stats.reused_bytes,"source_bytes_read":stats.source_bytes_read}),
+        format_args!(
+            "Completed {id}, sent {} bytes, reused {} bytes",
+            stats.sent_bytes, stats.reused_bytes
+        ),
+    )
+}
+
 fn run(cli: Cli) -> Result<()> {
     let mut limits = Limits::default();
     if let Some(n) = cli.max_bytes {
@@ -411,13 +488,90 @@ fn run(cli: Cli) -> Result<()> {
             })
         }
         #[cfg(feature = "s3")]
+        Command::Jobs => {
+            let store = job_store(cli.jobs_dir)?;
+            for status in store.list()? {
+                let phase = status.phase.as_str();
+                emit(
+                    &mut out,
+                    cli.json,
+                    json!({"id":status.id,"phase":phase,"running":status.running,"pause_requested":status.pause_requested,
+                    "confirmed_bytes":status.confirmed_bytes,"archive_bytes":status.archive_bytes}),
+                    format_args!(
+                        "{}  {}  {}  {}/{} bytes",
+                        status.id,
+                        phase,
+                        if status.running { "running" } else { "idle" },
+                        status.confirmed_bytes,
+                        status.archive_bytes
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+        #[cfg(feature = "s3")]
+        Command::Pause { id } => {
+            job_store(cli.jobs_dir)?.pause(&id)?;
+            emit(
+                &mut out,
+                cli.json,
+                json!({"id":id,"request":"pause"}),
+                format_args!("Pause requested for {id}"),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Cancel { id } => {
+            let store = job_store(cli.jobs_dir)?;
+            store.cancel(&id, &job_client(&store, &id, &cli.aws)?)?;
+            let phase = store.status(&id)?.phase.as_str();
+            emit(
+                &mut out,
+                cli.json,
+                json!({"id":id,"phase":phase}),
+                format_args!("{id} {phase}"),
+            )
+        }
+        #[cfg(feature = "s3")]
+        Command::Resume { id } => {
+            let store = job_store(cli.jobs_dir)?;
+            resume_upload(
+                &store,
+                &id,
+                &job_client(&store, &id, &cli.aws)?,
+                &mut out,
+                cli.json,
+                &mut ctx,
+            )
+        }
+        #[cfg(feature = "s3")]
         Command::Upload {
+            resumable,
             archive,
             destination,
             transfer,
         } => {
             require_local(&archive, "specify a local archive")?;
             let dest = destination.parse()?;
+            if resumable {
+                let store = job_store(cli.jobs_dir)?;
+                let client = cli.aws.client()?;
+                let id = store.create_upload(
+                    &client,
+                    &archive,
+                    dest,
+                    gaga_app::s3::UploadJobOptions {
+                        storage_class: transfer.options().storage_class,
+                        part_bytes: None,
+                        limits,
+                        aws: gaga_app::s3::AwsOptions {
+                            profile: cli.aws.profile,
+                            region: cli.aws.region,
+                        },
+                    },
+                    &ctx,
+                )?;
+                return resume_upload(&store, &id, &client, &mut out, cli.json, &mut ctx);
+            }
             let job = cli
                 .aws
                 .client()?

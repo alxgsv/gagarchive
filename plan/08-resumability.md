@@ -11,6 +11,30 @@ gaga resume <job-id>
 gaga cancel <job-id>
 ```
 
+## First increment — existing local archives to S3
+
+The experimental [job API](../crates/gaga-app/src/s3/jobs.rs) and
+[CLI](../README.md#resume-an-existing-archive-upload) support
+`gaga upload --resumable`. The full checklist below also covers packing
+and recovery without a local journal, which remain open.
+
+- [x] Create a durable job after verifying the local archive. Save its
+  identity, expected output, profile reference, embedded index and part size.
+- [x] Persist upload IDs and ordered receipts in SQLite. Keep one synced
+  pending part and commit its receipt before freeing the space.
+- [x] List, pause, resume or cancel by job ID. Enforce a single active
+  worker and reacquire SDK credentials in a new CLI process.
+- [x] Reconcile paginated part listings, replay lost acknowledgments and
+  check object identity, class, length and composite checksum after
+  ambiguous completion. Protect uncertain completion and allow cancellation after a confirmed foreign conflict.
+- [x] Exercise [library failures](../crates/gaga-app/tests/upload.rs) and
+  [process termination](../crates/gaga-cli/tests/upload.rs) against the
+  loopback endpoint, including a killed worker and an expired upload ID.
+- [ ] Add local and direct S3 pack checkpoints, frozen inventory, Store and
+  Zstandard replay, and recovery from the staging key alone.
+- [ ] Exercise credential rotation and real disk exhaustion during resume.
+  Current tests inject a damaged spool and use fresh clients on loopback.
+
 ## Application API
 
 - [ ] Expose job creation, listing, status, progress subscription, pause,

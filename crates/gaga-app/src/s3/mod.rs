@@ -2,6 +2,8 @@
 //! refreshes credentials. No operation in this module starts a restoration.
 
 mod auth;
+mod jobs;
+pub use jobs::{JobFailure, JobPhase, JobStatus, ResumeReport, UploadJobOptions, UploadJobs};
 mod multipart;
 mod source;
 mod transfer;

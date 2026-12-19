@@ -98,6 +98,7 @@ fn workspace(options: &TransferOptions) -> Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     builder
         .prefix(".gaga-upload-")
+        .rand_bytes(20)
         .permissions(Permissions::from_mode(0o700));
     match &options.work_dir {
         Some(path) => builder.tempdir_in(path),
@@ -337,7 +338,7 @@ impl TransferPlan {
     }
 }
 
-fn index_digest(
+pub(super) fn index_digest(
     file: &mut (impl Read + Seek),
     token: &CancellationToken,
     mut sink: Option<&mut Multipart<'_>>,
@@ -365,7 +366,32 @@ fn index_digest(
     Ok(hex::encode(hash.finalize()))
 }
 
+fn read_archive_bytes(file: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
+    file.read_exact(bytes).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::new(
+                ErrorKind::SourceChanged,
+                "local archive changed during transfer",
+            )
+        } else {
+            io_error("read archive for upload")(e)
+        }
+    })
+}
+
 impl Existing {
+    fn verify(&self, token: &CancellationToken) -> Result<()> {
+        self.check()?;
+        let checked = crate::archive::Source::from_file(
+            self.file
+                .try_clone()
+                .map_err(io_error("duplicate archive handle"))?,
+            token,
+        )?;
+        Reader::open(&checked, self.limits.read)?.verify()?;
+        self.check()
+    }
+
     fn check(&self) -> Result<()> {
         let m = self
             .file
@@ -397,15 +423,7 @@ impl Existing {
             ctx.cancellation.check()?;
             let n = (report.archive_size - offset).min(buffer.len() as u64) as usize;
             let bytes = &mut buffer[..n];
-            if let Err(e) = file.read_exact(bytes) {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    return Err(Error::new(
-                        ErrorKind::SourceChanged,
-                        "local archive changed during transfer",
-                    ));
-                }
-                return Err(io_error("read archive for upload")(e));
-            }
+            read_archive_bytes(file, bytes)?;
             parts.write_all(bytes).map_err(io_error("send archive"))?;
             if offset + n as u64 > start {
                 index
@@ -448,15 +466,7 @@ impl Transfer {
         token.check()?;
         multipart::check_free(&client.s3, &plan.index)?;
         if let Input::Upload(old) = &source {
-            old.check()?;
-            let checked = crate::archive::Source::from_file(
-                old.file
-                    .try_clone()
-                    .map_err(io_error("duplicate archive handle"))?,
-                &token,
-            )?;
-            Reader::open(&checked, old.limits.read)?.verify()?;
-            old.check()?;
+            old.verify(&token)?;
         }
         let mut index = File::options()
             .read(true)
@@ -557,10 +567,66 @@ impl Transfer {
     }
 }
 
+impl Transfer {
+    /// Verify once before accepting a resumable upload. Persist the exact
+    /// embedded suffix so final publication does not need the source file.
+    pub(super) fn prepare_job(
+        self,
+        token: &CancellationToken,
+    ) -> Result<(TempDir, TransferPlan, String, String)> {
+        let Input::Upload(mut existing) = self.source else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "expected a local archive",
+            ));
+        };
+        existing.verify(token)?;
+        let mut index = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(self.job.path().join("index.stage"))
+            .map_err(io_error("create job index"))?;
+        existing
+            .file
+            .seek(std::io::SeekFrom::Start(
+                existing.report.archive_size - existing.report.index_size,
+            ))
+            .map_err(io_error("seek to embedded index"))?;
+        let mut remaining = existing.report.index_size;
+        let mut buf = vec![0; 256 << 10];
+        while remaining > 0 {
+            token.check()?;
+            let n = remaining.min(buf.len() as u64) as usize;
+            read_archive_bytes(&mut existing.file, &mut buf[..n])?;
+            index
+                .write_all(&buf[..n])
+                .map_err(io_error("persist job index"))?;
+            remaining -= n as u64;
+        }
+        existing.check()?;
+        index.sync_all().map_err(io_error("sync job index"))?;
+        let digest = index_digest(&mut index, token, None)?;
+        Ok((
+            self.job,
+            self.plan,
+            super::jobs::identity(&existing.state),
+            digest,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{self, Cursor, SeekFrom};
+
+    #[test]
+    fn truncated_embedded_index_is_a_source_change() {
+        let mut file = Cursor::new(b"short");
+        let err = read_archive_bytes(&mut file, &mut [0; 64]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SourceChanged);
+    }
 
     struct InterruptedOnce(Cursor<Vec<u8>>, bool);
     impl Read for InterruptedOnce {
