@@ -1,0 +1,12 @@
+[package]
+name = "gaga-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gaga-core.workspace = true

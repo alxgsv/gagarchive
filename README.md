@@ -6,7 +6,10 @@ without downloading the whole archive. Each file is stored as-is or
 compressed independently with Zstandard.
 
 The [version 1 format specification](docs/format-v1.md) is a draft.
-The CLI and libraries are planned.
+The Rust workspace includes the first library interfaces, a v1 footer
+reader and a test harness. See [CONTRIBUTING.md](CONTRIBUTING.md) for
+build instructions and the [implementation plan](plan/01-workspace.md)
+for upcoming archive operations.
 
 ## Testing an implementation
 

@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/gaga-core", "crates/gaga-app", "crates/gaga-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+gaga-core = { path = "crates/gaga-core" }
+gaga-app = { path = "crates/gaga-app" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

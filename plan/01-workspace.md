@@ -61,19 +61,19 @@ order. The dependencies in each step identify work that can start earlier.
 
 ## Work
 
-- [ ] Create `gaga-core`, `gaga-app`, and `gaga-cli` (binary `gaga`) in one
+- [x] Create `gaga-core`, `gaga-app`, and `gaga-cli` (binary `gaga`) in one
   Cargo workspace. Keep dependencies pointing toward the format crate.
   Add adapters and bindings in their own steps.
-- [ ] Define input options, typed results, and error contracts for both
+- [x] Define input options, typed results, and error contracts for both
   libraries. The Application API accepts explicit configuration and exposes
   progress and cancellation for long operations. Libraries never prompt,
   print to the terminal, or exit the host process.
-- [ ] Define the shared error categories in §6.4. Preserve the underlying
+- [x] Define the shared error categories in §6.4. Preserve the underlying
   cause and operation context without exposing credentials.
-- [ ] Load [the manifest](../tests/vectors/manifest.json) in tests. Decode
+- [x] Load [the manifest](../tests/vectors/manifest.json) in tests. Decode
   paths from hex, keep 64-bit values exact, and expose a fake byte source
   that records requests and can simulate short reads and large objects.
-- [ ] Add CI for formatting, linting, workspace tests, and
+- [x] Add CI for formatting, linting, workspace tests, and
   `python3 tests/generate_vectors.py --check`. Keep real cloud tests opt-in.
 
 ## Acceptance
@@ -85,4 +85,5 @@ order. The dependencies in each step identify work that can start earlier.
   A separate integration test target imports only the public Rust APIs.
 - An altered fixture fails the reproducibility check. A virtual oversized
   index test never allocates a buffer proportional to the virtual object.
-- Record the compiler baseline and local test commands in the contributor docs.
+- Record the compiler baseline and local test commands in the
+  [contributor docs](../CONTRIBUTING.md).
