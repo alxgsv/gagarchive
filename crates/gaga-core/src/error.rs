@@ -15,6 +15,8 @@ pub enum ErrorKind {
     Unsupported,
     ResourceLimit,
     Cancelled,
+    AlreadyExists,
+    SourceChanged,
 }
 
 pub struct Error {

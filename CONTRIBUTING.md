@@ -2,7 +2,8 @@
 
 Use Rust 1.91.0 or newer with Cargo, rustfmt and Clippy, plus Python 3.10+
 for the independent [fixture generator](tests/generate_vectors.py).
-A C toolchain builds the bundled Zstandard library.
+A C toolchain builds the bundled Zstandard and SQLite libraries.
+Local filesystem operations in `gaga-app` and `gaga-cli` require Unix.
 Run these commands from the repository root. Only the initial dependency
 fetch needs network access. No AWS account or credentials are needed.
 
@@ -34,8 +35,18 @@ tests before connecting an operation to a CLI command or UI.
   cancellation. The [public API tests](crates/gaga-app/tests/public_api.rs)
   exercise both libraries from an external caller. Error sources may contain
   sensitive details. Keep them out of logs and user-visible diagnostics.
-- [gaga-cli](crates/gaga-cli/src/main.rs) builds the `gaga` binary. Only
-  `cargo run --frozen -p gaga-cli -- --version` is available at this stage.
+- [gaga-cli](crates/gaga-cli/src/main.rs) builds the [local CLI](README.md#local-cli).
+  Run `cargo run --frozen -p gaga-cli -- --help` to see the commands.
+
+## Local workflow tests
+
+Run `cargo test --frozen -p gaga-app --test local` first, then
+`cargo test --frozen -p gaga-cli --test local`. Both use the same
+[fixture tree](tests/support/local.rs). Set `TMPDIR` to choose a writable
+location for test workspaces.
+The CLI tests invoke the compiled binary and compare its listing and
+error handling with the public API. The disk exhaustion test uses a
+SQLite page limit to trigger `SQLITE_FULL` without filling the host disk.
 
 ## Format tests
 

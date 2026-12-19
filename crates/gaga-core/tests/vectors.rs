@@ -281,6 +281,26 @@ fn lookup_reads_only_the_candidate_page_and_no_empty_payload() {
 }
 
 #[test]
+fn index_validation_skips_data_and_streaming_an_item_skips_metadata() {
+    let archive = fixture("single.gga");
+    let source = RecordingSource::new(archive.byte_len(), &archive);
+    let reader = Reader::open(&source, OPTIONS).unwrap();
+    source.requests.borrow_mut().clear();
+    reader.verify_index().unwrap();
+    assert_eq!(*source.requests.borrow(), [(43, 73)]);
+
+    let mut entries = reader.entries("").unwrap();
+    let item = entries.next_item().unwrap().unwrap();
+    assert_eq!(item.metadata().path, "a");
+    assert!(entries.next().is_none());
+    source.requests.borrow_mut().clear();
+    let mut bytes = Vec::new();
+    item.read_to(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"abc");
+    assert_eq!(*source.requests.borrow(), [(32, 3)]);
+}
+
+#[test]
 fn oversized_root_and_failed_page_reads_cannot_look_empty() {
     let case = manifest().oversized_root;
     let suffix = hex::decode(case.footer_hex).unwrap();

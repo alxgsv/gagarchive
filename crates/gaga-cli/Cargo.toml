@@ -14,3 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 gaga-app.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -8,7 +8,8 @@ compressed independently with Zstandard.
 The [version 1 format specification](docs/format-v1.md) is a draft.
 The Rust [Format API](crates/gaga-core/src/lib.rs) can write archives, browse
 detached indexes, stream individual files, and verify a complete archive.
-Directory traversal and CLI commands are still [planned](plan/04-local-cli.md).
+The Rust [Application API](crates/gaga-app/src/lib.rs) and [gaga CLI](#local-cli)
+support local archives on Unix. S3 support is [planned](plan/).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions.
 
 ## Writing an archive in Rust
@@ -90,30 +91,93 @@ them. The generator uses only the Python standard library.
 
 One index describes exactly one archive. To keep the pair together, place
 both files in the same directory with the same base name. For example,
-`photos.2024.gga` pairs with `photos.2024.ggi`.
+`photos.2024.gga` pairs with `photos.2024.ggi`. For a local archive whose
+name does not end in `.gga`, the application appends `.ggi` to the whole
+name, so `backup.2024.12` pairs with `backup.2024.12.ggi`.
 
 To search across many archives, an application can build a local catalog
 from their `.ggi` files. The catalog is optional and can be rebuilt from the
 indexes at any time.
 
-## Proposed CLI
+## Local CLI
 
-The planned command-line tool is called `gaga`. These examples show the
-intended workflow. The commands are not yet implemented.
+Build and install from the repository root with Rust 1.91+ and a C toolchain.
 
 ```sh
-# Create a self-contained archive.
-gaga pack ./photos -o photos.gga
-
-# Copy its embedded index to photos.ggi.
-gaga index photos.gga
-
-# Browse the external index, even with the archive offline.
-gaga ls photos.ggi
-
-# Retrieve one file from the available archive.
-gaga extract photos.gga 2024/birthday.jpg
+cargo install --locked --path crates/gaga-cli
+gaga --help
 ```
+
+For a directory containing `photos/2024/birthday.jpg`, try this round trip.
+
+```sh
+gaga pack ./photos -o photos.gga
+gaga index photos.gga
+gaga ls photos.ggi
+gaga verify photos.gga
+gaga extract photos.gga 2024/birthday.jpg -o ./restored
+```
+
+The recovered file is `restored/2024/birthday.jpg`. Both `ls` and `extract`
+accept an exact path, a directory such as `2024` to select a subtree, or
+no path for the entire archive. Extraction defaults to the current directory.
+
+### Packing
+
+- A single file keeps its base name. A directory contributes its contents,
+  including empty directories. Links, special files and names that cannot
+  be represented in v1 cause an error. Use a filesystem snapshot for a
+  consistent backup of a live tree. The packer checks file identity, size
+  and timestamps when reading each entry, but files may change afterwards.
+- The default `--compression auto` samples up to 64 KiB per file. It uses
+  Zstandard level 3 if the sample shrinks by at least 5%. Select
+  `--compression store` or `--compression zstd` to override this choice.
+  Empty files always use Store.
+- Budget space next to the output for the staged archive, a temporary
+  SQLite inventory and index buffers on disk. `--max-inventory-bytes` caps
+  the database file alone. Interrupting a job requires restarting it.
+- Use `pack --index` to create both files in one pass. The archive is
+  published first and remains usable if publishing the index fails.
+
+### Reading and recovery
+
+- `gaga ls photos.ggi` works with the archive offline. With a `.gga` input,
+  `ls`, `verify` and `extract` check a sibling `.ggi` if present. A mismatch
+  fails the operation. Use `--embedded-only` to ignore the sibling explicitly.
+- `index` validates the embedded index and copies it without decoding file
+  data. `verify` also checks every payload and compares the complete sibling
+  index when present.
+- Commands refuse to overwrite existing files. Extract into a private
+  directory on a filesystem supporting hard links. Existing parents of a
+  selected entry can be reused. A selected directory must be new.
+  Files appear at their final paths only after verification. An interruption
+  can leave earlier files and directories in place. Extraction restores
+  permission bits and modification times where available.
+
+### Automation
+
+Use `--json` for JSON Lines on stdout and `--progress` for counters on
+stderr. Check the exit status even after receiving listing rows.
+`--max-entries` limits the entire archive. `--max-bytes` limits uncompressed
+input for packing or decoded bytes for verification and extraction.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | I/O failure or unavailable input |
+| 2 | Invalid arguments |
+| 3 | Archive path absent |
+| 4 | Invalid format or integrity failure |
+| 5 | Unsupported feature or input |
+| 6 | Resource limit |
+| 7 | Destination already exists |
+| 8 | Source changed |
+| 130 | Cancelled with Ctrl+C |
+
+Rust clients can call `gaga_app::pack`, `index`, `list`, `verify` and `extract`
+directly. Pass an `OperationContext` for progress and cancellation. The
+[local API test](crates/gaga-app/tests/local.rs) demonstrates the same
+round trip without a CLI process.
 
 ## Storing archives in Amazon S3
 

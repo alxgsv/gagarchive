@@ -73,7 +73,8 @@ pub(crate) fn check_id(id: &[u8; 16]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_path(path: &str) -> Result<()> {
+/// Validate a complete archive entry path according to v1 section 4.3.
+pub fn check_path(path: &str) -> Result<()> {
     if !(1..=65535).contains(&path.len())
         || path.contains(['\0', '\\'])
         || matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())

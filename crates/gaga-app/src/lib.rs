@@ -1,5 +1,15 @@
 //! Application contracts shared by the CLI, desktop client, and bindings.
-//! Local packing itself is planned for step 04.
+//! Local operations accept an explicit context for progress and cancellation.
+
+mod archive;
+mod extract;
+mod local;
+mod pack;
+
+pub use archive::{index, list, verify};
+pub use extract::extract;
+pub use gaga_core::{ArchiveInfo, Codec, Entry, EntryKind, ReadOptions};
+pub use pack::pack;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +32,9 @@ pub struct PackOptions {
     pub destination: PathBuf,
     pub compression: Compression,
     pub create_external_index: bool,
+    pub limits: Limits,
+    /// Optional byte ceiling on the SQLite inventory file (excludes journals and spools).
+    pub max_inventory_bytes: Option<u64>,
 }
 
 /// Returned only after the requested outputs have been published.
@@ -64,11 +77,94 @@ pub struct OperationContext<'a> {
     pub on_progress: &'a mut dyn FnMut(Progress),
 }
 
-impl OperationContext<'_> {
+impl<'a> OperationContext<'a> {
+    pub fn new(on_progress: &'a mut dyn FnMut(Progress)) -> Self {
+        Self {
+            cancellation: CancellationToken::default(),
+            on_progress,
+        }
+    }
+
     /// Stop if cancellation was requested before or during the callback.
     pub fn report(&mut self, progress: Progress) -> Result<()> {
         self.cancellation.check()?;
         (self.on_progress)(progress);
         self.cancellation.check()
     }
+}
+
+/// Local resource policy. The decoded byte limit also applies to the entire
+/// selected extraction and to the uncompressed input of a pack operation.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub read: ReadOptions,
+    pub max_entries: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            read: ReadOptions::default(),
+            max_entries: u64::MAX,
+        }
+    }
+}
+
+impl PackOptions {
+    pub fn new(source: impl Into<PathBuf>, destination: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            compression: Compression::Auto,
+            create_external_index: false,
+            max_inventory_bytes: None,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Archive or detached index to read. Archive operations check a sibling
+/// .ggi when present unless embedded_only is set.
+#[derive(Clone, Debug)]
+pub struct ArchiveOptions {
+    pub source: PathBuf,
+    pub embedded_only: bool,
+    pub limits: Limits,
+}
+impl ArchiveOptions {
+    pub fn new(source: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            embedded_only: false,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// None selects the entire archive. A directory selects itself and its descendants.
+#[derive(Clone, Debug)]
+pub struct ExtractOptions {
+    pub archive: ArchiveOptions,
+    pub path: Option<String>,
+    pub destination: PathBuf,
+}
+impl ExtractOptions {
+    pub fn new(source: impl Into<PathBuf>) -> Self {
+        Self {
+            archive: ArchiveOptions::new(source),
+            path: None,
+            destination: ".".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexReport {
+    pub destination: PathBuf,
+    pub info: ArchiveInfo,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadReport {
+    pub info: ArchiveInfo,
+    pub progress: Progress,
 }

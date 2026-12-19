@@ -208,6 +208,14 @@ impl<'a, I: AsyncByteSource + ?Sized, A: AsyncByteSource + ?Sized> Reader<'a, I,
         if self.pairing == Pairing::Matched {
             self.compare_index(archive).await?;
         }
+        self.validate(Some(archive), |_| Ok(())).await
+    }
+
+    async fn validate(
+        &self,
+        archive: Option<&A>,
+        mut on_entry: impl FnMut(&Entry) -> Result<()>,
+    ) -> Result<()> {
         let mut cursor = 32;
         let mut directories = BTreeSet::new();
         let mut metadata = self.options.max_directory_bytes;
@@ -229,10 +237,11 @@ impl<'a, I: AsyncByteSource + ?Sized, A: AsyncByteSource + ?Sized> Reader<'a, I,
                         .ok_or_else(|| {
                             Error::new(ErrorKind::ResourceLimit, "retain directory paths")
                         })?;
-                    directories.insert(entry.path);
-                } else {
+                    directories.insert(entry.path.clone());
+                } else if let Some(archive) = archive {
                     payload::copy(archive, &entry, &mut std::io::sink(), &mut output).await?;
                 }
+                on_entry(&entry)?;
             }
         }
         Ok(())
@@ -302,6 +311,30 @@ impl<'a, I: ByteSource + ?Sized, A: ByteSource + ?Sized> Reader<'a, I, A> {
         immediate(self.lookup_async(path))
     }
 
+    /// Validate the entire index including cross-page and parent relationships.
+    /// No payloads are decoded. A detached index remains unchecked against its archive.
+    pub fn verify_index(&self) -> Result<()> {
+        immediate(self.validate(None, |_| Ok(())))
+    }
+
+    /// Notify the caller after each verified entry. An error stops verification.
+    pub fn verify_with(&self, on_entry: impl FnMut(&Entry) -> Result<()>) -> Result<()> {
+        let archive = self.archive()?;
+        if self.pairing == Pairing::Matched {
+            immediate(self.compare_index(archive))?;
+        }
+        immediate(self.validate(Some(archive), on_entry))
+    }
+
+    /// Bind a validated entry to the source for subsequent streaming.
+    pub fn item(&self, path: &str) -> Result<ReadEntry<'a, A>> {
+        Ok(ReadEntry {
+            entry: self.lookup(path)?,
+            archive: self.archive,
+            limit: self.options.max_output_bytes,
+        })
+    }
+
     /// Stream a file. Discard all output if any error occurs, including a final digest failure.
     pub fn read_to(&self, path: &str, sink: &mut (impl Write + ?Sized)) -> Result<()> {
         immediate(self.read_to_async(path, sink))
@@ -318,5 +351,43 @@ impl<I: ByteSource + ?Sized, A: ByteSource + ?Sized> Iterator for Entries<'_, '_
     type Item = Result<Entry>;
     fn next(&mut self) -> Option<Self::Item> {
         immediate(self.next_async())
+    }
+}
+
+/// A validated entry tied to its original immutable archive, if available.
+pub struct ReadEntry<'a, A: ?Sized> {
+    entry: Entry,
+    archive: Option<&'a A>,
+    limit: u64,
+}
+
+impl<A: ByteSource + ?Sized> ReadEntry<'_, A> {
+    pub fn metadata(&self) -> &Entry {
+        &self.entry
+    }
+
+    /// Stream this file without fetching its index page again. Discard output on error.
+    pub fn read_to(&self, sink: &mut (impl Write + ?Sized)) -> Result<()> {
+        let source = self
+            .archive
+            .ok_or_else(|| Error::new(ErrorKind::Unavailable, "access detached archive"))?;
+        if self.entry.kind != EntryKind::File {
+            return Err(Error::new(ErrorKind::Unsupported, "read directory as file"));
+        }
+        let mut budget = self.limit;
+        immediate(payload::copy(source, &self.entry, sink, &mut budget))
+    }
+}
+
+impl<'a, I: ByteSource + ?Sized, A: ByteSource + ?Sized> Entries<'_, 'a, I, A> {
+    /// Advance the same iterator and retain the ability to stream each file.
+    pub fn next_item(&mut self) -> Option<Result<ReadEntry<'a, A>>> {
+        self.next().map(|result| {
+            result.map(|entry| ReadEntry {
+                entry,
+                archive: self.reader.archive,
+                limit: self.reader.options.max_output_bytes,
+            })
+        })
     }
 }

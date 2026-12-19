@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 gaga-core.workspace = true
+rustix = { version = "1", features = ["fs"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+zstd-safe = { version = "7", default-features = false, features = ["std"] }
