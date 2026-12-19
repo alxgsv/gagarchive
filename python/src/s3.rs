@@ -4,7 +4,7 @@
 use crate::app::{Cancel, LimitsArg, Source, compression, limits, token};
 use crate::errors::detached;
 use crate::reader::check_batch;
-use crate::task::{Callback, Feed, Outlet, run};
+use crate::task::{Callback, Feed, Outlet, run, run_read_only};
 use crate::types::{self, Object, make};
 use gaga_app::s3::{
     self, ArchiveClass, AwsOptions, RecoveryOptions, RestoreAction, RestoreOptions, RestoreTier,
@@ -136,18 +136,21 @@ impl S3Client {
     #[pyo3(signature = (*, profile=None, region=None))]
     fn new(py: Python<'_>, profile: Option<String>, region: Option<String>) -> PyResult<Self> {
         let aws = AwsOptions { profile, region };
-        let client = run(py, None, None, |_| s3::S3Client::new(aws.clone()))?;
+        let options = aws.clone();
+        let client = run_read_only(py, None, None, move |_| s3::S3Client::new(options))?;
         Ok(Self { client, aws })
     }
 
     fn identity<'py>(&self, py: Python<'py>) -> Object<'py> {
-        let identity = run(py, None, None, |_| self.client.identity())?;
+        let client = self.client.clone();
+        let identity = run_read_only(py, None, None, move |_| client.identity())?;
         make(py, "Identity", (identity.account, identity.arn))
     }
 
     fn head<'py>(&self, py: Python<'py>, uri: &str) -> Object<'py> {
         let object = object(py, uri)?;
-        let result = run(py, None, None, |_| self.client.head(&object))?;
+        let client = self.client.clone();
+        let result = run_read_only(py, None, None, move |_| client.head(&object))?;
         metadata(py, &result)
     }
 
@@ -179,7 +182,7 @@ impl S3Client {
             result
         };
         Ok(Objects {
-            feed: Feed::spawn(token(cancel), produce)?,
+            feed: Feed::spawn(token(cancel), produce)?.read_only(),
             ready: Vec::new().into_iter(),
             bucket,
         })
@@ -197,11 +200,12 @@ impl S3Client {
     ) -> PyResult<Source> {
         let archive = object(py, uri)?;
         let index = index_uri.map(|uri| object(py, uri)).transpose()?;
-        run(py, token(cancel), None, |ctx| {
+        let client = self.client.clone();
+        run_read_only(py, token(cancel), None, move |ctx| {
             ctx.cancellation.check()?;
-            let archive = self.client.open_version(&archive, version_id.as_deref())?;
+            let archive = client.open_version(&archive, version_id.as_deref())?;
             ctx.cancellation.check()?;
-            let index = index.map(|index| self.client.open(&index)).transpose()?;
+            let index = index.map(|index| client.open(&index)).transpose()?;
             Ok(Source(ArchiveOptions::s3(archive, index)))
         })
     }
@@ -272,11 +276,12 @@ impl S3Client {
         &self,
         py: Python<'py>,
         uri: &str,
-        version_id: Option<&str>,
+        version_id: Option<String>,
     ) -> Object<'py> {
         let archive = object(py, uri)?;
-        let status = run(py, None, None, |_| {
-            self.client.restore_status(&archive, version_id)
+        let client = self.client.clone();
+        let status = run_read_only(py, None, None, move |_| {
+            client.restore_status(&archive, version_id.as_deref())
         })?;
         restore_status(py, &status)
     }
@@ -286,14 +291,15 @@ impl S3Client {
         &self,
         py: Python<'py>,
         uri: &str,
-        version_id: Option<&str>,
+        version_id: Option<String>,
         tier: &str,
         days: i32,
     ) -> Object<'py> {
         let archive = object(py, uri)?;
         let options = restore_options(tier, days)?;
-        let plan = run(py, None, None, |_| {
-            self.client.plan_restore(&archive, version_id, options)
+        let client = self.client.clone();
+        let plan = run_read_only(py, None, None, move |_| {
+            client.plan_restore(&archive, version_id.as_deref(), options)
         })?;
         restore_plan(py, &plan)
     }

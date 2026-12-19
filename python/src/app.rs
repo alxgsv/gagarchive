@@ -4,9 +4,9 @@ use crate::entries::{Batches, Entries};
 use crate::errors::detached;
 use crate::reader::{check_batch, options};
 use crate::source::path;
-use crate::task::{Callback, Feed, Outlet, run};
+use crate::task::{Callback, Feed, Outlet, run, run_read_only};
 use crate::types;
-use gaga_app::{ArchiveOptions, Compression, OperationContext, PackOptions, Result};
+use gaga_app::{ArchiveOptions, Compression, OperationContext, PackOptions};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -118,7 +118,7 @@ impl Source {
             timeout: timeout.unwrap_or(default.timeout),
             retries: retries.unwrap_or(default.retries),
         };
-        run(py, None, None, move |_| {
+        run_read_only(py, None, None, move |_| {
             let open = |url: &str| gaga_app::HttpSource::open_with(url, options);
             let index = index_url.as_deref().map(open).transpose()?;
             Ok(Self(ArchiveOptions::http(open(&url)?, index)))
@@ -151,16 +151,6 @@ fn selection(value: Option<PyRef<'_, Selection>>) -> gaga_app::Selection {
     value
         .map(|selection| selection.0.clone())
         .unwrap_or_default()
-}
-
-/// Run an operation that reports progress and accepts cancellation.
-fn read_report<'py>(
-    py: Python<'py>,
-    cancel: Cancel<'_>,
-    progress: Option<Callback>,
-    operation: impl FnOnce(&mut OperationContext<'_>) -> Result<gaga_app::ReadReport> + Send,
-) -> types::Object<'py> {
-    types::read(py, &run(py, token(cancel), progress, operation)?)
 }
 
 #[pyfunction]
@@ -237,7 +227,7 @@ pub fn list_entries(
         }
         result.map(|_| ())
     };
-    let feed = Feed::spawn(token(cancel), produce)?;
+    let feed = Feed::spawn(token(cancel), produce)?.read_only();
     Ok(Entries::new(Batches::Feed(feed), size))
 }
 
@@ -251,7 +241,10 @@ pub fn verify<'py>(
     cancel: Cancel<'_>,
 ) -> types::Object<'py> {
     let options = self::archive(archive, limits)?;
-    read_report(py, cancel, progress, |ctx| gaga_app::verify(&options, ctx))
+    let report = run_read_only(py, token(cancel), progress, move |ctx| {
+        gaga_app::verify(&options, ctx)
+    })?;
+    types::read(py, &report)
 }
 
 #[pyfunction]
@@ -267,9 +260,10 @@ pub fn extract<'py>(
 ) -> types::Object<'py> {
     let options = self::archive(archive, limits)?;
     let selection = self::selection(selection);
-    read_report(py, cancel, progress, |ctx| {
+    let report = run(py, token(cancel), progress, |ctx| {
         selection.extract(&options, &destination, ctx)
-    })
+    })?;
+    types::read(py, &report)
 }
 
 /// A store of durable local packing jobs.
