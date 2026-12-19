@@ -1,6 +1,10 @@
 //! Public reader behavior beyond the static conformance corpus.
 
-use gaga_core::{AsyncByteSource, ByteSource, ErrorKind, FileSource, ReadOptions, Reader, Result};
+use gaga_core::{
+    AsyncByteSource, ByteSource, Codec, Error, ErrorKind, FileSource, ReadOptions, Reader, Result,
+    Writer,
+};
+use std::cell::Cell;
 use std::task::{Context, Poll, Waker};
 
 const SINGLE: &[u8] = include_bytes!("../../../tests/vectors/single.gga");
@@ -124,6 +128,101 @@ fn asynchronous_adapter_can_suspend_on_every_range() {
         }
     }
     panic!("reader made no progress");
+}
+
+const MIB: u64 = 1 << 20;
+
+/// One read of this archive decodes to 4 MiB.
+fn compressible() -> Vec<u8> {
+    use std::io::Read;
+    let mut archive = Vec::new();
+    let mut writer = Writer::new(&mut archive, Default::default()).unwrap();
+    let zeros = std::io::repeat(0).take(4 * MIB);
+    let entry = writer
+        .add_file("zeros", Default::default(), Codec::Zstandard, zeros)
+        .unwrap();
+    assert!(entry.stored_size < 64 * 1024);
+    writer.finish().unwrap();
+    archive
+}
+
+/// Stop after this many checkpoints.
+struct Limited<'a>(&'a [u8], Cell<u64>);
+
+impl ByteSource for Limited<'_> {
+    fn byte_len(&self) -> u64 {
+        self.0.byte_len()
+    }
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        self.0.read_exact_at(offset, buffer)
+    }
+    fn checkpoint(&self) -> Result<()> {
+        let Some(left) = self.1.get().checked_sub(1) else {
+            return Err(Error::new(ErrorKind::Cancelled, "stop here"));
+        };
+        self.1.set(left);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_source_can_stop_the_decoder_between_two_reads() -> Result<()> {
+    let archive = compressible();
+    let source = Limited(&archive, Cell::new(3));
+    let reader = Reader::open(&source, Default::default())?;
+    let error = reader.verify().unwrap_err();
+    assert_eq!(
+        (error.kind(), error.operation()),
+        (ErrorKind::Cancelled, "stop here")
+    );
+    source.1.set(3);
+    let mut output = Vec::new();
+    let error = reader.read_to("zeros", &mut output).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    assert!((1..=4 * 64 * 1024).contains(&output.len()));
+
+    source.1.set(u64::MAX);
+    reader.verify()?;
+    assert!(u64::MAX - source.1.get() >= 4 * MIB / (64 * 1024));
+    Ok(())
+}
+
+/// Suspend at every checkpoint, but never in a read.
+struct Suspending(Vec<u8>);
+
+impl AsyncByteSource for Suspending {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+    async fn read_range(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        self.0[..].read_exact_at(offset, buffer)
+    }
+    async fn checkpoint_async(&self) -> Result<()> {
+        let mut first = true;
+        std::future::poll_fn(|_| match std::mem::take(&mut first) {
+            true => Poll::Pending,
+            false => Poll::Ready(Ok(())),
+        })
+        .await
+    }
+}
+
+#[test]
+fn an_asynchronous_source_can_suspend_the_decoder() {
+    let source = Suspending(compressible());
+    let mut future = std::pin::pin!(async {
+        let reader = Reader::open_async(&source, Default::default()).await?;
+        reader.verify_async().await
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    loop {
+        polls += 1;
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            break result.unwrap();
+        }
+    }
+    assert!(polls > 4 * MIB / (64 * 1024), "{polls} polls");
 }
 
 // Appendix A has a single page at [43, 116) and its root at [116, 237).

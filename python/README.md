@@ -123,9 +123,7 @@ needs only `read(size)`. Short reads are fine. An empty result ends the input.
 `entries()` fetches 1,000 entries at a time. Set `batch_size`, or call
 `next_batch()` to receive a list.
 
-Ctrl+C stops native work between blocks. `verify()` checks for it once per
-64 KiB of stored data, which can take seconds if a file is extremely
-compressible.
+Ctrl+C stops native work between blocks of at most 64 KiB.
 
 ## Work with directories
 

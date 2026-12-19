@@ -116,6 +116,10 @@ impl ByteSource for Source {
             Self::File(file) => file.read_exact_at(offset, out),
         }
     }
+
+    fn checkpoint(&self) -> Result<()> {
+        poll()
+    }
 }
 
 /// A borrowed binary file object. Its length is fixed when it is opened.
@@ -256,21 +260,6 @@ impl Read for Input {
                 block.read(out)
             }
         }
-    }
-}
-
-/// Decoded bytes in memory. One compressed block can expand to gigabytes, so
-/// reading the source does not check for signals often enough.
-#[derive(Default)]
-pub struct Memory(pub Vec<u8>);
-
-impl Write for Memory {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        poll().map_err(io_error)?;
-        self.0.write(bytes)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

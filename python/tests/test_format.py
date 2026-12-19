@@ -581,10 +581,8 @@ def test_signals_interrupt_native_reads_and_writes() -> None:
 
     output = io.BytesIO()
     with ga.Writer(output) as small:
-        small.add_directory("many")
-        for name in range(512):
-            small.add_file(f"many/{name:03}", bytes(1 << 20))
-        small.add_file("zeros", bytes(1 << 30))
+        # A single read returns all of its compressed bytes.
+        assert small.add_file("zeros", bytes(1 << 30)).stored_size < 1 << 16
     reader = ga.open_archive(output.getvalue())
     started = time.perf_counter()
     reader.verify()

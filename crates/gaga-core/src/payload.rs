@@ -120,6 +120,7 @@ pub(crate) async fn copy(
                 .map_err(decode_error)?;
             let n = chunk.pos();
             output.emit(&decoded[..n])?;
+            source.checkpoint_async().await?;
             if hint == 0 {
                 if remaining != 0 || input.pos != size {
                     return Err(malformed("reject trailing Zstandard bytes"));

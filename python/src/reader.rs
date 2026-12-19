@@ -2,7 +2,7 @@
 
 use crate::entries::{Batches, Cursor, Entries, Entry};
 use crate::errors::detached;
-use crate::source::{BLOCK, Memory, Source, WritableFile};
+use crate::source::{BLOCK, Source, WritableFile};
 use crate::task::{Feed, Outlet};
 use crate::types;
 use gaga_core::{Pairing, ReadOptions, Result};
@@ -147,9 +147,9 @@ impl Reader {
 
     fn read<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyBytes>> {
         let data = self.with(py, |reader| {
-            let mut data = Memory::default();
+            let mut data = Vec::new();
             reader.read_to(path, &mut data)?;
-            Ok(data.0)
+            Ok(data)
         })?;
         Ok(PyBytes::new(py, &data))
     }
