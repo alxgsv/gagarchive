@@ -62,6 +62,7 @@ from an archive URI and optional index with no local search catalog.
 
 | Step | Result |
 | --- | --- |
+| [16](16-agent-cli.md) | Let agents discover CLI capabilities, preview actions and recover interrupted work |
 | [12](12-desktop.md) | Browse individual archives and indexes in a desktop app |
 | [10](10-catalog.md) | Add optional cross-archive search with a rebuildable local catalog |
 | [13](13-python.md) | Bind both APIs for Python |

@@ -53,6 +53,8 @@ cloud results. A release does not claim an untested recovery path.
 
 ## Later releases
 
+- [ ] Run the [agent CLI scenarios](16-agent-cli.md#acceptance) without
+  a terminal. Check compatibility with existing JSON Lines consumers.
 - [ ] Verify the [desktop app](12-desktop.md) uses public APIs and runs
   without a CLI installation or catalog.
 - [ ] When [cross-archive search](10-catalog.md) ships, delete and rebuild
