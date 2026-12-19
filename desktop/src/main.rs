@@ -3,6 +3,7 @@ mod errors;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
+mod restore;
 #[cfg(test)]
 mod test_support;
 mod view;
@@ -11,14 +12,17 @@ use browser::{Browser, Page, Row};
 use gaga_app::{
     CancellationToken, Compression, OperationContext, PackJobStatus, PackJobs, PackOptions,
     PackReport, Pairing, Progress as OperationProgress,
-    s3::{AwsOptions, JobStatus as UploadJobStatus, ResumeReport, S3Client, S3Uri, UploadJobs},
+    s3::{
+        ArchiveClass, AwsOptions, JobStatus as UploadJobStatus, ResumeReport, S3Client, S3Uri,
+        TransferOptions, UploadJobs,
+    },
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -56,9 +60,56 @@ impl S3Location {
             },
         })
     }
+
+    fn parse_archive_destination(uri: &str, profile: &str, region: &str) -> Result<Self, String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("Enter an S3 archive destination like s3://bucket/archive.gga.".into());
+        }
+        let parsed = S3Uri::parse_object(uri).map_err(|_| {
+            "Enter an S3 archive destination like s3://bucket/archive.gga.".to_owned()
+        })?;
+        if !parsed.key().ends_with(".gga") {
+            return Err("S3 archive destination must end in .gga.".into());
+        }
+        let optional = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        Ok(Self {
+            uri: parsed,
+            aws: AwsOptions {
+                profile: optional(profile),
+                region: optional(region),
+            },
+        })
+    }
+}
+
+#[derive(Clone)]
+struct S3Estimate {
+    target: S3Location,
+    index: S3Uri,
+    storage_class: ArchiveClass,
+    max_archive_bytes: u64,
+    max_index_bytes: u64,
+    part_bytes: u64,
+    scratch_bytes: u64,
+    stage_prefix: String,
+}
+
+impl S3Estimate {
+    fn archive(&self) -> String {
+        browser::s3_name(&self.target.uri)
+    }
+
+    fn index(&self) -> String {
+        browser::s3_name(&self.index)
+    }
 }
 
 struct S3Open {
+    restore_index: bool,
     error: Option<String>,
 }
 
@@ -68,6 +119,9 @@ struct CreateOptions {
     compression: Compression,
     external_index: bool,
     resumable: bool,
+    s3_destination: bool,
+    s3_storage_class: ArchiveClass,
+    s3_estimate: Option<Box<S3Estimate>>,
     error: Option<String>,
 }
 
@@ -78,6 +132,9 @@ impl CreateOptions {
             compression: Compression::Auto,
             external_index: false,
             resumable: false,
+            s3_destination: false,
+            s3_storage_class: ArchiveClass::DeepArchive,
+            s3_estimate: None,
             error: None,
         }
     }
@@ -111,47 +168,73 @@ fn default_jobs_dir() -> Option<PathBuf> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
-#[cfg(test)]
 type S3ClientFactory = Arc<dyn Fn(AwsOptions) -> gaga_app::Result<S3Client> + Send + Sync>;
-#[cfg(not(test))]
-type S3ClientFactory = ();
-
-#[cfg(test)]
-fn optional_s3_client(
-    factory: &Option<S3ClientFactory>,
-    aws: AwsOptions,
-) -> gaga_app::Result<Option<S3Client>> {
-    factory.as_ref().map(|factory| factory(aws)).transpose()
-}
-
-#[cfg(not(test))]
-fn optional_s3_client(
-    _: &Option<S3ClientFactory>,
-    _: AwsOptions,
-) -> gaga_app::Result<Option<S3Client>> {
-    Ok(None)
-}
 
 fn make_s3_client(
     factory: &Option<S3ClientFactory>,
     aws: AwsOptions,
 ) -> gaga_app::Result<S3Client> {
-    #[cfg(test)]
-    if let Some(client) = optional_s3_client(factory, aws.clone())? {
-        return Ok(client);
+    match factory {
+        Some(factory) => factory(aws),
+        None => S3Client::new(aws),
     }
-    #[cfg(not(test))]
-    let _ = factory;
-    S3Client::new(aws)
+}
+
+fn normalize_path(path: &Path) -> gaga_app::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                gaga_app::Error::new(gaga_app::ErrorKind::Unavailable, "resolve source path")
+                    .with_source(error)
+            })?
+            .join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                let candidate = resolved.join(part);
+                match fs::canonicalize(&candidate) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(_) => resolved.push(part),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn check_job_store_outside_source(root: &Path, source: &Path) -> gaga_app::Result<PathBuf> {
+    let source = source.canonicalize().map_err(|error| {
+        gaga_app::Error::new(gaga_app::ErrorKind::Unavailable, "resolve source path")
+            .with_source(error)
+    })?;
+    let resolved = normalize_path(root)?;
+    if resolved.starts_with(&source) {
+        return Err(gaga_app::Error::new(
+            gaga_app::ErrorKind::Unsupported,
+            "choose a job store outside the source tree",
+        ));
+    }
+    Ok(resolved)
 }
 
 fn jobs_root(dir: Option<PathBuf>) -> gaga_app::Result<PathBuf> {
-    dir.ok_or_else(|| {
+    let path = dir.ok_or_else(|| {
         gaga_app::Error::new(
             gaga_app::ErrorKind::Unsupported,
             "set GAGA_JOBS_DIR for persistent jobs",
         )
-    })
+    })?;
+    normalize_path(&path)
 }
 
 fn jobs_store(dir: Option<PathBuf>) -> gaga_app::Result<PackJobs> {
@@ -278,6 +361,10 @@ enum Action {
         options: CreateOptions,
         destination: PathBuf,
     },
+    CreateS3 {
+        options: CreateOptions,
+        estimate: S3Estimate,
+    },
 }
 
 impl Action {
@@ -323,6 +410,28 @@ enum Outcome {
         job_id: String,
         error: gaga_app::Error,
     },
+    CreatedS3 {
+        archive: String,
+        index: String,
+        storage_class: ArchiveClass,
+        report: Option<PackReport>,
+        browser: gaga_app::Result<Arc<Browser>>,
+    },
+    CreateS3Paused {
+        archive: String,
+        job_id: String,
+    },
+    CreateS3JobError {
+        archive: String,
+        job_id: String,
+        error: gaga_app::Error,
+    },
+    CreateS3Incomplete {
+        archive: String,
+        error: gaga_app::Error,
+        job_dir: PathBuf,
+        stage: String,
+    },
 }
 
 fn destination_directory(source: &Path) -> PathBuf {
@@ -365,6 +474,9 @@ fn archive_destination(path: PathBuf) -> PathBuf {
 
 enum Busy {
     Choosing,
+    Estimating {
+        token: CancellationToken,
+    },
     Running {
         label: &'static str,
         token: CancellationToken,
@@ -386,6 +498,13 @@ struct Desktop {
     scroll: ScrollHandle,
     busy: Option<Busy>,
     create_options: Option<CreateOptions>,
+    create_s3_uri: Entity<InputState>,
+    create_s3_profile: Entity<InputState>,
+    create_s3_region: Entity<InputState>,
+    restores: restore::Restores,
+    restored_ids: Vec<usize>,
+    index_aws: Option<AwsOptions>,
+    s3_version: Entity<InputState>,
     s3_open: Option<S3Open>,
     s3_uri: Entity<InputState>,
     s3_profile: Entity<InputState>,
@@ -416,6 +535,33 @@ impl Desktop {
             }
         })
         .detach();
+        let create_s3_uri =
+            cx.new(|cx| InputState::new(window, cx).placeholder("s3://bucket/archive.gga"));
+        let create_s3_profile =
+            cx.new(|cx| InputState::new(window, cx).placeholder("AWS profile (optional)"));
+        let create_s3_region =
+            cx.new(|cx| InputState::new(window, cx).placeholder("AWS region (optional)"));
+        for input in [
+            create_s3_uri.clone(),
+            create_s3_profile.clone(),
+            create_s3_region.clone(),
+        ] {
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(options) = &mut this.create_options
+                    && options.s3_destination
+                {
+                    let had_estimate = options.s3_estimate.take().is_some();
+                    let had_error = options.error.take().is_some();
+                    if had_estimate || had_error {
+                        cx.notify();
+                    }
+                }
+            })
+            .detach();
+        }
+        let s3_version =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Object version ID (optional)"));
         let s3_uri =
             cx.new(|cx| InputState::new(window, cx).placeholder("s3://bucket/archive.gga or .ggi"));
         let s3_profile =
@@ -435,6 +581,13 @@ impl Desktop {
             scroll: ScrollHandle::default(),
             busy: None,
             create_options: None,
+            create_s3_uri,
+            create_s3_profile,
+            create_s3_region,
+            restores: restore::Restores::new(),
+            restored_ids: Vec::new(),
+            index_aws: None,
+            s3_version,
             s3_open: None,
             s3_uri,
             s3_profile,
@@ -466,15 +619,51 @@ impl Desktop {
     fn is_locked(&self) -> bool {
         self.busy.is_some()
             || self.create_options.is_some()
+            || self.restores.panel.is_some()
             || self.s3_open.is_some()
             || self.jobs.is_some()
     }
 
+    fn show_browser(
+        &mut self,
+        browser: Arc<Browser>,
+        aws: Option<AwsOptions>,
+        ids: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.set_window_title(&browser.name);
+        self.index_aws = aws.filter(|_| browser.report.pairing == Pairing::Unchecked);
+        self.browser = Some(browser);
+        self.restored_ids = ids;
+        #[cfg(target_os = "macos")]
+        self.icons.get_mut().clear(cx);
+        let restored_selection = !self.restored_ids.is_empty();
+        self.filter.update(cx, |filter, cx| {
+            filter.set_value("", window, cx);
+            if !restored_selection {
+                filter.focus(window, cx);
+            }
+        });
+        if restored_selection {
+            self.focus.focus(window, cx);
+        }
+        self.load_page(0, cx);
+    }
+
     fn load_page(&mut self, offset: usize, cx: &mut Context<Self>) {
         if let Some(browser) = &self.browser {
-            self.page = browser.page(&self.filter.read(cx).value(), offset);
+            let filter = self.filter.read(cx).value();
+            if !filter.is_empty() {
+                self.restored_ids.clear();
+            }
+            self.page = if self.restored_ids.is_empty() {
+                browser.page(&filter, offset)
+            } else {
+                browser.selection_page(&self.restored_ids)
+            };
             self.selected = 0;
-            self.checked.clear();
+            self.checked = self.restored_ids.iter().copied().collect();
             self.anchor = None;
             self.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
@@ -650,8 +839,8 @@ impl Desktop {
             && self.has_selection()
     }
 
-    fn extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<usize> = if self.checked.is_empty() {
+    fn selected_ids(&self) -> Vec<usize> {
+        if self.checked.is_empty() {
             self.page
                 .rows
                 .get(self.selected)
@@ -660,7 +849,11 @@ impl Desktop {
                 .collect()
         } else {
             self.checked.iter().copied().collect()
-        };
+        }
+    }
+
+    fn extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.selected_ids();
         if ids.is_empty() {
             return;
         }
@@ -697,8 +890,16 @@ impl Desktop {
         if self.is_locked() {
             return;
         }
-        self.s3_open = Some(S3Open { error: None });
-        for input in [&self.s3_uri, &self.s3_profile, &self.s3_region] {
+        self.s3_open = Some(S3Open {
+            error: None,
+            restore_index: false,
+        });
+        for input in [
+            &self.s3_uri,
+            &self.s3_profile,
+            &self.s3_region,
+            &self.s3_version,
+        ] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.s3_uri.update(cx, |input, cx| input.focus(window, cx));
@@ -724,6 +925,14 @@ impl Desktop {
         if self.busy.is_some() || self.s3_open.is_none() {
             return;
         }
+        if self
+            .s3_open
+            .as_ref()
+            .is_some_and(|panel| panel.restore_index)
+        {
+            self.review_restore(window, cx);
+            return;
+        }
         let location = S3Location::parse(
             self.s3_uri.read(cx).value().as_ref(),
             self.s3_profile.read(cx).value().as_ref(),
@@ -745,6 +954,153 @@ impl Desktop {
         }
     }
 
+    fn reset_creation_s3_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.create_s3_uri,
+            &self.create_s3_profile,
+            &self.create_s3_region,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn select_creation_destination(
+        &mut self,
+        s3: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(options) = &mut self.create_options else {
+            return;
+        };
+        if options.s3_destination != s3 {
+            options.s3_destination = s3;
+            options.s3_estimate = None;
+            options.error = None;
+        }
+        if s3 {
+            self.create_s3_uri
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn estimate_s3_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(options) = self.create_options.clone() else {
+            return;
+        };
+        let target = match S3Location::parse_archive_destination(
+            self.create_s3_uri.read(cx).value().as_ref(),
+            self.create_s3_profile.read(cx).value().as_ref(),
+            self.create_s3_region.read(cx).value().as_ref(),
+        ) {
+            Ok(target) => target,
+            Err(message) => {
+                if let Some(options) = &mut self.create_options {
+                    options.error = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(options) = &mut self.create_options {
+            options.error = None;
+            options.s3_estimate = None;
+        }
+        let token = CancellationToken::default();
+        self.busy = Some(Busy::Estimating {
+            token: token.clone(),
+        });
+        self.focus.focus(window, cx);
+        let source = options.source;
+        let compression = options.compression;
+        let resumable = options.resumable;
+        let storage_class = options.s3_storage_class;
+        let jobs_dir = self.jobs_dir.clone();
+        let factory = self.s3_factory();
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    token.check()?;
+                    let client = make_s3_client(&factory, target.aws.clone())?;
+                    let work_dir = if resumable {
+                        token.check()?;
+                        let root = jobs_root(jobs_dir)?;
+                        let root = check_job_store_outside_source(&root, &source)?;
+                        UploadJobs::new(&root)?;
+                        Some(check_job_store_outside_source(&root, &source)?)
+                    } else {
+                        None
+                    };
+                    token.check()?;
+                    let mut pack = PackOptions::s3(source, target.uri.clone());
+                    pack.compression = compression;
+                    let mut ignore = |_| {};
+                    let ctx = &mut OperationContext {
+                        cancellation: token,
+                        on_progress: &mut ignore,
+                    };
+                    let transfer = client.pack(
+                        &pack,
+                        TransferOptions {
+                            storage_class,
+                            work_dir,
+                            part_bytes: None,
+                        },
+                        ctx,
+                    )?;
+                    let plan = transfer.plan();
+                    let estimate = S3Estimate {
+                        target,
+                        index: plan.index.clone(),
+                        storage_class: plan.storage_class,
+                        max_archive_bytes: plan.max_archive_bytes,
+                        max_index_bytes: plan.max_index_bytes,
+                        part_bytes: plan.part_bytes,
+                        scratch_bytes: plan.scratch_bytes,
+                        stage_prefix: format!("s3://{}/.gaga/jobs/", plan.archive.bucket()),
+                    };
+                    drop(transfer);
+                    Ok::<_, gaga_app::Error>(estimate)
+                })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if matches!(this.busy, Some(Busy::Estimating { .. })) {
+                    this.busy = None;
+                }
+                if let Some(options) = &mut this.create_options
+                    && options.s3_destination
+                {
+                    match result {
+                        Ok(estimate) => {
+                            options.s3_estimate = Some(Box::new(estimate));
+                            options.error = None;
+                        }
+                        Err(error) => {
+                            options.error = Some(errors::explain(error));
+                        }
+                    }
+                }
+                if this
+                    .create_options
+                    .as_ref()
+                    .is_some_and(|options| options.s3_destination)
+                {
+                    this.create_s3_uri
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn new_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
@@ -762,6 +1118,7 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| match answer {
                 Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
                     let source = paths.pop().expect("one source path");
+                    this.reset_creation_s3_inputs(window, cx);
                     this.create_options = Some(CreateOptions::new(source));
                     this.busy = None;
                     this.focus.focus(window, cx);
@@ -818,6 +1175,21 @@ impl Desktop {
         let Some(options) = self.create_options.clone() else {
             return;
         };
+        if options.s3_destination {
+            if let Some(estimate) = options.s3_estimate.clone() {
+                self.start(
+                    Action::CreateS3 {
+                        options,
+                        estimate: *estimate,
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.estimate_s3_creation(window, cx);
+            }
+            return;
+        }
         self.choose_destination(options, window, cx);
     }
 
@@ -1170,6 +1542,11 @@ impl Desktop {
     }
 
     fn pause_or_cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(Busy::Estimating { token }) = &self.busy {
+            token.cancel();
+            cx.notify();
+            return;
+        }
         let (token, job_id, pause_requested) = match &self.busy {
             Some(Busy::Running {
                 token,
@@ -1191,19 +1568,30 @@ impl Desktop {
             }
             cx.notify();
             let dir = self.jobs_dir.clone();
-            let task = cx.background_spawn(async move { jobs_store(dir)?.pause(&job_id) });
+            let expected_id = job_id.clone();
+            let task = cx.background_spawn(async move {
+                if PackJobs::is_pack_id(&job_id) {
+                    jobs_store(dir)?.pause(&job_id)
+                } else {
+                    upload_store(dir)?.pause(&job_id)
+                }
+            });
             cx.spawn(async move |view, cx| {
                 let result = task.await;
                 if let Err(error) = result {
                     let _ = view.update(cx, |this, cx| {
                         if let Some(Busy::Running {
-                            pause_requested, ..
+                            job_id: Some(active),
+                            pause_requested,
+                            ..
                         }) = &mut this.busy
+                            && *active == expected_id
+                            && *pause_requested
                         {
                             *pause_requested = false;
+                            this.notice = Some(errors::explain(error));
+                            cx.notify();
                         }
-                        this.notice = Some(errors::explain(error));
-                        cx.notify();
                     });
                 }
             })
@@ -1222,6 +1610,7 @@ impl Desktop {
             let path: PathBuf = path.components().collect();
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => {
+                    self.reset_creation_s3_inputs(window, cx);
                     self.create_options = Some(CreateOptions::new(path));
                     self.focus.focus(window, cx);
                     cx.notify();
@@ -1254,20 +1643,29 @@ impl Desktop {
 
     fn start(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let s3_open = matches!(&action, Action::OpenS3(_));
+        let index_aws = match &action {
+            Action::OpenS3(location) => Some(location.aws.clone()),
+            Action::CreateS3 { estimate, .. } => Some(estimate.target.aws.clone()),
+            _ => None,
+        };
+        let version = self.s3_version.read(cx).value().trim().to_owned();
+        let closing_creation = self.create_options.is_some();
         let token = CancellationToken::default();
         self.notice = None;
         self.create_options = None;
         let progress = Arc::new(Mutex::new(OperationProgress::default()));
         let done = Arc::new(AtomicBool::new(false));
-        let resumable_create =
-            matches!(&action, Action::Create { options, .. } if options.resumable);
+        let resumable_create = matches!(
+            &action,
+            Action::Create { options, .. } | Action::CreateS3 { options, .. } if options.resumable
+        );
         let label = if resumable_create {
             "Preparing archive…"
         } else {
             match &action {
                 Action::Open(_) | Action::OpenS3(_) => "Reading index…",
                 Action::Extract { .. } => "Extracting…",
-                Action::Create { .. } => "Creating archive…",
+                Action::Create { .. } | Action::CreateS3 { .. } => "Creating archive…",
             }
         };
         self.busy = Some(Busy::Running {
@@ -1278,7 +1676,7 @@ impl Desktop {
             job_id: None,
             pause_requested: false,
         });
-        if s3_open {
+        if s3_open || closing_creation {
             self.focus.focus(window, cx);
         }
         cx.notify();
@@ -1345,10 +1743,12 @@ impl Desktop {
                             cancellation: task_token,
                             on_progress: &mut report,
                         };
-                        let browser = match optional_s3_client(&factory, aws.clone())? {
-                            Some(client) => Browser::open_s3_with(&client, &uri, ctx),
-                            None => Browser::open_s3(&uri, aws, ctx),
-                        };
+                        let browser = Browser::open_s3(
+                            &uri,
+                            (!version.is_empty()).then_some(version.as_str()),
+                            || make_s3_client(&factory, aws),
+                            ctx,
+                        );
                         browser.map(|browser| Outcome::Opened(Arc::new(browser)))
                     });
                     task.await
@@ -1386,8 +1786,7 @@ impl Desktop {
                         source,
                         compression,
                         external_index,
-                        resumable: _,
-                        error: _,
+                        ..
                     } = options;
                     let mut pack = PackOptions::new(source, &path);
                     pack.compression = compression;
@@ -1482,6 +1881,236 @@ impl Desktop {
                         Err(error) => Err(error),
                     }
                 }
+                Action::CreateS3 { options, estimate } => {
+                    let CreateOptions {
+                        source,
+                        compression,
+                        resumable,
+                        ..
+                    } = options;
+                    let S3Location { uri, aws } = estimate.target.clone();
+                    let index = estimate.index.clone();
+                    let storage_class = estimate.storage_class;
+                    let archive_name = browser::s3_name(&uri);
+                    let index_name = browser::s3_name(&index);
+                    if resumable {
+                        let create_token = token.clone();
+                        let create_dir = jobs_dir.clone();
+                        let create_factory = factory.clone();
+                        let create_aws = aws.clone();
+                        let create_uri = uri.clone();
+                        let created = cx
+                            .background_spawn(async move {
+                                create_token.check()?;
+                                let client = make_s3_client(&create_factory, create_aws.clone())?;
+                                create_token.check()?;
+                                let store = upload_store(create_dir)?;
+                                let mut ignore = |_| {};
+                                let ctx = &mut OperationContext {
+                                    cancellation: create_token,
+                                    on_progress: &mut ignore,
+                                };
+                                let mut pack = PackOptions::s3(source, create_uri);
+                                pack.compression = compression;
+                                let job_id = store.create_pack(
+                                    &client,
+                                    &pack,
+                                    TransferOptions {
+                                        storage_class,
+                                        work_dir: None,
+                                        part_bytes: None,
+                                    },
+                                    create_aws,
+                                    ctx,
+                                )?;
+                                Ok::<_, gaga_app::Error>((job_id, client))
+                            })
+                            .await;
+                        match created {
+                            Ok((job_id, client)) => {
+                                let active_id = job_id.clone();
+                                let _ = view.update_in(cx, |this, _, cx| {
+                                    if let Some(Busy::Running {
+                                        label,
+                                        job_id: active,
+                                        ..
+                                    }) = &mut this.busy
+                                    {
+                                        *label = "Creating archive…";
+                                        *active = Some(active_id);
+                                        cx.notify();
+                                    }
+                                });
+                                let resume_token = token.clone();
+                                let resume_progress = Arc::clone(&progress);
+                                let resume_dir = jobs_dir.clone();
+                                let resume_id = job_id.clone();
+                                let open_target = if storage_class == ArchiveClass::DeepArchive {
+                                    index.clone()
+                                } else {
+                                    uri.clone()
+                                };
+                                let resumed = cx
+                                    .background_spawn(async move {
+                                        let store = upload_store(resume_dir)?;
+                                        let mut report = move |value: OperationProgress| {
+                                            if let Ok(mut stored) = resume_progress.lock() {
+                                                *stored = value;
+                                            }
+                                        };
+                                        let ctx = &mut OperationContext {
+                                            cancellation: resume_token.clone(),
+                                            on_progress: &mut report,
+                                        };
+                                        let report = store.resume(&resume_id, &client, ctx)?;
+                                        Ok::<_, gaga_app::Error>((report, client))
+                                    })
+                                    .await;
+                                match resumed {
+                                    Ok((_report, client)) => {
+                                        if let Ok(mut stored) = progress.lock() {
+                                            *stored = OperationProgress::default();
+                                        }
+                                        let _ = view.update_in(cx, |this, _, cx| {
+                                            if let Some(Busy::Running {
+                                                label,
+                                                job_id,
+                                                show_bytes,
+                                                pause_requested,
+                                                progress,
+                                                ..
+                                            }) = &mut this.busy
+                                            {
+                                                *label = "Reading index…";
+                                                *job_id = None;
+                                                *show_bytes = false;
+                                                *pause_requested = false;
+                                                *progress = OperationProgress::default();
+                                                cx.notify();
+                                            }
+                                        });
+                                        let open_token = token.clone();
+                                        let open_progress = Arc::clone(&progress);
+                                        let browser = cx
+                                            .background_spawn(async move {
+                                                let mut report = move |value: OperationProgress| {
+                                                    if let Ok(mut stored) = open_progress.lock() {
+                                                        *stored = value;
+                                                    }
+                                                };
+                                                let mut open_ctx = OperationContext {
+                                                    cancellation: open_token,
+                                                    on_progress: &mut report,
+                                                };
+                                                Browser::open_s3_with(
+                                                    &client,
+                                                    &open_target,
+                                                    &mut open_ctx,
+                                                )
+                                                .map(Arc::new)
+                                            })
+                                            .await;
+                                        Ok(Outcome::CreatedS3 {
+                                            archive: archive_name,
+                                            index: index_name,
+                                            storage_class,
+                                            report: None,
+                                            browser,
+                                        })
+                                    }
+                                    Err(error)
+                                        if error.operation() == "upload paused"
+                                            || (error.kind() == gaga_app::ErrorKind::Cancelled
+                                                && gaga_app::JobFailure::from_error(&error)
+                                                    .is_none()) =>
+                                    {
+                                        Ok(Outcome::CreateS3Paused {
+                                            archive: archive_name,
+                                            job_id,
+                                        })
+                                    }
+                                    Err(error) => Ok(Outcome::CreateS3JobError {
+                                        archive: archive_name,
+                                        job_id,
+                                        error,
+                                    }),
+                                }
+                            }
+                            Err(error)
+                                if error.kind() == gaga_app::ErrorKind::Cancelled
+                                    && gaga_app::JobFailure::from_error(&error).is_none() =>
+                            {
+                                Ok(Outcome::CreateStoppedBeforeJob)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        let open_target = if storage_class == ArchiveClass::DeepArchive {
+                            index.clone()
+                        } else {
+                            uri.clone()
+                        };
+                        let task_token = token.clone();
+                        let task_progress = Arc::clone(&progress);
+                        let task = cx.background_spawn(async move {
+                            task_token.check()?;
+                            let client = make_s3_client(&factory, aws)?;
+                            task_token.check()?;
+                            let mut pack = PackOptions::s3(source, uri.clone());
+                            pack.compression = compression;
+                            let mut report = move |value: OperationProgress| {
+                                if let Ok(mut stored) = task_progress.lock() {
+                                    *stored = value;
+                                }
+                            };
+                            let ctx = &mut OperationContext {
+                                cancellation: task_token.clone(),
+                                on_progress: &mut report,
+                            };
+                            let transfer = client.pack(
+                                &pack,
+                                TransferOptions {
+                                    storage_class,
+                                    work_dir: None,
+                                    part_bytes: None,
+                                },
+                                ctx,
+                            )?;
+                            let job_dir = transfer.plan().job_dir.clone();
+                            let stage = browser::s3_name(&transfer.plan().stage);
+                            let outcome = match transfer.execute(ctx) {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    if job_dir.join("pending").exists() {
+                                        return Ok(Outcome::CreateS3Incomplete {
+                                            archive: browser::s3_name(&uri),
+                                            error,
+                                            job_dir,
+                                            stage,
+                                        });
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            let mut ignore = |_| {};
+                            let mut open_ctx = OperationContext {
+                                cancellation: task_token,
+                                on_progress: &mut ignore,
+                            };
+                            let browser =
+                                Browser::open_s3_with(&client, &open_target, &mut open_ctx)
+                                    .map(Arc::new);
+                            Ok(Outcome::CreatedS3 {
+                                archive: browser::s3_name(&uri),
+                                index: browser::s3_name(&index),
+                                storage_class,
+                                report: Some(outcome.archive),
+                                browser,
+                            })
+                        });
+                        task.await
+                    }
+                }
                 Action::Create {
                     options,
                     destination: path,
@@ -1490,8 +2119,7 @@ impl Desktop {
                         source,
                         compression,
                         external_index,
-                        resumable: _,
-                        error: _,
+                        ..
                     } = options;
                     let mut pack = PackOptions::new(source, &path);
                     pack.compression = compression;
@@ -1531,15 +2159,7 @@ impl Desktop {
                 match result {
                     Ok(Outcome::Opened(browser)) => {
                         this.s3_open = None;
-                        window.set_window_title(&browser.name);
-                        this.browser = Some(browser);
-                        #[cfg(target_os = "macos")]
-                        this.icons.get_mut().clear(cx);
-                        this.filter.update(cx, |filter, cx| {
-                            filter.set_value("", window, cx);
-                            filter.focus(window, cx);
-                        });
-                        this.load_page(0, cx);
+                        this.show_browser(browser, index_aws, Vec::new(), window, cx);
                     }
                     Ok(Outcome::Extracted { count, folders }) => {
                         let files = count - folders;
@@ -1574,15 +2194,7 @@ impl Desktop {
                         );
                         match browser {
                             Ok(browser) => {
-                                window.set_window_title(&browser.name);
-                                this.browser = Some(browser);
-                                #[cfg(target_os = "macos")]
-                                this.icons.get_mut().clear(cx);
-                                this.filter.update(cx, |filter, cx| {
-                                    filter.set_value("", window, cx);
-                                    filter.focus(window, cx);
-                                });
-                                this.load_page(0, cx);
+                                this.show_browser(browser, index_aws, Vec::new(), window, cx);
                             }
                             Err(error) => {
                                 notice.push_str(&format!(
@@ -1628,6 +2240,101 @@ impl Desktop {
                         let reason = errors::explain(error);
                         this.notice = Some(create_job_error_notice(&name, &job_id, &reason));
                     }
+                    Ok(Outcome::CreatedS3 {
+                        archive,
+                        index,
+                        storage_class,
+                        report,
+                        browser,
+                    }) => {
+                        let (entries, size) = match (&browser, &report) {
+                            (Ok(browser), _) => (
+                                browser.report.info.entry_count,
+                                browser.report.info.archive_size,
+                            ),
+                            (Err(_), Some(report)) => (report.entries, report.archive_size),
+                            (Err(_), None) => (0, 0),
+                        };
+                        let noun = if entries == 1 { "item" } else { "items" };
+                        let class = view::archive_class_label(storage_class);
+                        let mut notice = if entries == 0 && size == 0 {
+                            format!("Created {archive} · {class}.")
+                        } else {
+                            format!(
+                                "Created {archive} · {entries} {noun} · {} · {class}.",
+                                view::bytes(size)
+                            )
+                        };
+                        match browser {
+                            Ok(browser) => {
+                                if storage_class == ArchiveClass::DeepArchive {
+                                    notice.push_str(&format!(
+                                        " Opened the .ggi index at {index} for browsing."
+                                    ));
+                                }
+                                this.show_browser(browser, index_aws, Vec::new(), window, cx);
+                            }
+                            Err(error) => {
+                                if storage_class == ArchiveClass::DeepArchive {
+                                    notice.push_str(&format!(
+                                        " Could not open its .ggi index at {index}: {}",
+                                        errors::explain(error)
+                                    ));
+                                } else {
+                                    notice.push_str(&format!(
+                                        " Could not open it: {}",
+                                        errors::explain(error)
+                                    ));
+                                }
+                                if this.browser.is_some() {
+                                    this.filter.update(cx, |filter, cx| {
+                                        filter.focus(window, cx);
+                                    });
+                                } else {
+                                    this.focus.focus(window, cx);
+                                }
+                            }
+                        }
+                        this.notice = Some(notice);
+                    }
+                    Ok(Outcome::CreateS3Paused { archive, job_id }) => {
+                        let shortcut = if cfg!(target_os = "macos") {
+                            "⌘J"
+                        } else {
+                            "Ctrl+J"
+                        };
+                        this.notice = Some(format!(
+                            "Archive creation for {archive} stopped. Continue job {job_id} from Jobs ({shortcut})."
+                        ));
+                    }
+                    Ok(Outcome::CreateS3JobError {
+                        archive,
+                        job_id,
+                        error,
+                    }) => {
+                        let reason = errors::explain(error);
+                        this.notice =
+                            Some(create_job_error_notice(&archive, &job_id, &reason));
+                    }
+                    Ok(Outcome::CreateS3Incomplete {
+                        archive,
+                        error,
+                        job_dir,
+                        stage,
+                    }) => {
+                        let reason = errors::explain(error).trim_end_matches('.').to_owned();
+                        this.notice = Some(format!(
+                            "Archive creation for {archive} stopped after publication started: {reason}. Check S3 before restarting. Recovery data remains at {} and staging key {stage}.",
+                            job_dir.display()
+                        ));
+                        if this.browser.is_some() {
+                            this.filter.update(cx, |filter, cx| {
+                                filter.focus(window, cx);
+                            });
+                        } else {
+                            this.focus.focus(window, cx);
+                        }
+                    }
                     Err(error) => {
                         let message = errors::explain(error);
                         if s3_open {
@@ -1658,6 +2365,14 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.restores.panel.is_some() {
+            if !key.modifiers.modified() && key.key == "escape" {
+                self.close_restore(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.jobs.is_some() {
             if !key.modifiers.modified() && key.key == "escape" {
                 self.close_jobs(window, cx);
@@ -1667,6 +2382,16 @@ impl Desktop {
             return;
         }
         if self.create_options.is_some() {
+            let composing = [
+                &self.create_s3_uri,
+                &self.create_s3_profile,
+                &self.create_s3_region,
+            ]
+            .iter()
+            .any(|input| input.read(cx).is_composing());
+            if composing {
+                return;
+            }
             let plain = !key.modifiers.modified();
             if plain && key.key == "escape" {
                 self.cancel_creation(window, cx);
@@ -1682,7 +2407,12 @@ impl Desktop {
         if self.s3_open.is_some() {
             let mut composing = false;
             let mut editing = false;
-            for input in [&self.s3_uri, &self.s3_profile, &self.s3_region] {
+            for input in [
+                &self.s3_uri,
+                &self.s3_profile,
+                &self.s3_region,
+                &self.s3_version,
+            ] {
                 let input = input.read(cx);
                 composing |= input.is_composing();
                 editing |= input.focus_handle(cx).is_focused(window);
@@ -1750,8 +2480,9 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        if let Some(Busy::Running { token, .. }) = &self.busy {
-            token.cancel();
+        match &self.busy {
+            Some(Busy::Running { token, .. }) | Some(Busy::Estimating { token }) => token.cancel(),
+            _ => {}
         }
         for token in self.resuming_jobs.values() {
             token.cancel();
@@ -1790,7 +2521,11 @@ fn main() {
                 ..gpui_kit::component::TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Desktop::new(window, cx))
+                cx.new(|cx| {
+                    let desktop = Desktop::new(window, cx);
+                    desktop.load_restores(cx);
+                    desktop
+                })
             })
             .detach_and_log_err(cx);
         });

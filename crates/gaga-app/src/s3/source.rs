@@ -158,6 +158,26 @@ impl S3Client {
 
     /// Start range reads on the same version selected for restoration.
     pub fn open_version(&self, object: &S3Uri, version: Option<&str>) -> Result<S3Source> {
+        self.open_pinned(object, version, None)
+    }
+
+    /// Bind the first range read to a previous restore status, even without versioning.
+    pub fn open_checked(
+        &self,
+        object: &S3Uri,
+        requested_version: Option<&str>,
+        expected: &super::ObjectMetadata,
+    ) -> Result<S3Source> {
+        let version = super::pinned_version(requested_version, expected.version_id.as_deref());
+        self.open_pinned(object, version, Some(expected))
+    }
+
+    fn open_pinned(
+        &self,
+        object: &S3Uri,
+        version: Option<&str>,
+        expected: Option<&super::ObjectMetadata>,
+    ) -> Result<S3Source> {
         object.require_key()?;
         if version == Some("") {
             return Err(crate::Error::new(
@@ -166,6 +186,13 @@ impl S3Client {
             ));
         }
         let (output, length) = get(self.s3.get()?, object, version, None)?;
+        if let Some(expected) = expected
+            && (expected.version_id != output.version_id
+                || expected.size != length
+                || expected.etag != output.e_tag)
+        {
+            return Err(changed());
+        }
         let etag = output
             .e_tag
             .filter(|v| strong(v.as_bytes()))
@@ -180,8 +207,7 @@ impl S3Client {
             client: self.s3.clone(),
             object: object.clone(),
             etag,
-            request_version: version
-                .or_else(|| output.version_id.as_deref().filter(|v| *v != "null"))
+            request_version: super::pinned_version(version, output.version_id.as_deref())
                 .map(str::to_owned),
             version: output.version_id,
             length,

@@ -2,7 +2,7 @@
 use gaga_app::{
     ArchiveOptions, Codec, EntryKind, Error, ErrorKind, OperationContext, Pairing, ReadReport,
     Result, Selection,
-    s3::{AwsOptions, S3Client, S3Uri},
+    s3::{S3Client, S3Uri},
 };
 use std::path::{Path, PathBuf};
 
@@ -50,11 +50,18 @@ impl Browser {
         Self::from_options(ArchiveOptions::new(path), name, ctx)
     }
 
-    pub fn open_s3(uri: &S3Uri, aws: AwsOptions, ctx: &mut OperationContext<'_>) -> Result<Self> {
+    pub fn open_s3(
+        uri: &S3Uri,
+        version: Option<&str>,
+        client: impl FnOnce() -> Result<S3Client>,
+        ctx: &mut OperationContext<'_>,
+    ) -> Result<Self> {
         ctx.cancellation.check()?;
-        let client = S3Client::new(aws)?;
+        let client = client()?;
         ctx.cancellation.check()?;
-        Self::open_s3_with(&client, uri, ctx)
+        let source = client.open_version(uri, version)?;
+        ctx.cancellation.check()?;
+        Self::from_options(ArchiveOptions::s3(source, None), s3_name(uri), ctx)
     }
 
     pub fn open_s3_with(
@@ -62,11 +69,7 @@ impl Browser {
         uri: &S3Uri,
         ctx: &mut OperationContext<'_>,
     ) -> Result<Self> {
-        ctx.cancellation.check()?;
-        let source = client.open(uri)?;
-        ctx.cancellation.check()?;
-        let options = ArchiveOptions::s3(source, None);
-        Self::from_options(options, s3_name(uri), ctx)
+        Self::open_s3(uri, None, || Ok(client.clone()), ctx)
     }
 
     pub fn from_options(
@@ -122,6 +125,56 @@ impl Browser {
             previous: offset.saturating_sub(PAGE),
             rows,
         }
+    }
+
+    pub fn selection_page(&self, ids: &[usize]) -> Page {
+        let rows: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| self.rows.get(id).cloned())
+            .collect();
+        Page {
+            total: rows.len(),
+            rows,
+            ..Page::default()
+        }
+    }
+
+    /// Include descendants exactly once, even for overlapping directory selections.
+    pub fn selected_bytes(&self, ids: &[usize]) -> u64 {
+        let mut files = std::collections::BTreeSet::new();
+        let mut directories = Vec::new();
+        for &id in ids {
+            if let Some(row) = self.rows.get(id) {
+                if row.directory {
+                    directories.push(format!("{}/", row.path));
+                } else {
+                    files.insert(id);
+                }
+            }
+        }
+        // The listing is in byte order. Skip descendants already counted
+        // through a selected parent, including across multiple pages.
+        directories.sort_unstable();
+        let mut end = 0;
+        let mut sum = 0u64;
+        for prefix in directories {
+            let first = self.rows.partition_point(|row| row.path < prefix);
+            if first < end {
+                continue;
+            }
+            end = first;
+            for row in self.rows[first..]
+                .iter()
+                .take_while(|r| r.path.starts_with(&prefix))
+            {
+                files.remove(&row.id);
+                sum = sum.saturating_add(row.original);
+                end += 1;
+            }
+        }
+        files
+            .iter()
+            .fold(sum, |sum, &id| sum.saturating_add(self.rows[id].original))
     }
 
     pub fn extract_ids(
@@ -365,12 +418,16 @@ mod tests {
         let mut ctx = OperationContext::new(&mut ignore);
         ctx.cancellation.cancel();
         let uri = "s3://photos/online.gga".parse().unwrap();
-        let aws = AwsOptions {
-            profile: Some(" ".into()),
-            region: None,
-        };
         assert_eq!(
-            Browser::open_s3(&uri, aws, &mut ctx).err().unwrap().kind(),
+            Browser::open_s3(
+                &uri,
+                None,
+                || panic!("AWS setup after cancellation"),
+                &mut ctx
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::Cancelled
         );
         let origin = crate::test_support::fixture::Server::start();

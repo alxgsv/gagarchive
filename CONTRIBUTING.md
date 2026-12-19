@@ -110,7 +110,10 @@ configured AWS profile or environment, try **Open S3…** with explicit `.ggi`
 and `.gga` locations; keep credentials out of the app and its settings. Start
 a resumable S3 upload or direct pack with the CLI, then check that **Jobs…**
 lists its kind, phase, confirmed and estimated bytes, and lets you pause,
-resume and cancel it without exposing credentials.
+resume and cancel it without exposing credentials. Try **New Archive…** with
+**Destination → S3 archive**, review the estimate, and start a small private
+test upload in Standard or Deep Archive mode; verify that Standard opens the
+archive and Deep Archive opens its `.ggi` index for browsing.
 
 The [GPUI tests](desktop/src/tests.rs) run as part of `cargo test`. They
 mount the production view in a test window, simulate path picker responses
@@ -122,9 +125,20 @@ job tests use the loopback upload fixture from
 [`tests/support/upload.rs`](tests/support/upload.rs) to list `upload` and
 `s3-pack` jobs together with local packing jobs, check confirmed and
 estimated byte display, pause, resume and cancel through `UploadJobs`, and
-report busy ownership conflicts and missing multipart uploads. For a
-platform check, also drop a folder from Finder and cancel the destination
-picker; verify that the previous filter and selection remain unchanged.
+report busy ownership conflicts and missing multipart uploads. S3 creation
+tests check the estimate flow without S3 requests, profile and region
+forwarding, storage-class selection, destination validation and client
+errors, Standard archive opening, Deep Archive opening its `.ggi` index,
+resumable creation through `UploadJobs`, and pause routing for an in-flight
+S3 creation job. Restore tests use loopback S3 to check HEAD-only review,
+explicit submission, loss of a response, expiry, mismatched indexes and
+relaunch with a pinned version and multiple selected files. Run
+`cargo test --frozen --manifest-path desktop/Cargo.toml restore_` from the
+repository root. For a manual read-only check, choose **Restore…** from
+an index and close the review without pressing **Request Restore**, which
+can incur charges. For a platform check, also drop a folder from Finder and
+cancel the destination picker; verify that the previous filter and
+selection remain unchanged.
 
 ## HTTP workflow tests
 

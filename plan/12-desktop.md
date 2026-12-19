@@ -53,6 +53,21 @@ return later to browse or recover a file without using the terminal.
   native `S3Client` from the job's saved AWS profile and region hints, and
   report ownership conflicts, missing uploads and changed sources without
   exposing credentials.
+- [x] Choose an S3 archive output in the creation panel, with optional AWS
+  profile and region references and an explicit archive storage class
+  (Deep Archive by default or Standard; the sibling `.ggi` index stays in
+  Standard). Before starting, run the native planning call to review both
+  destinations, storage classes, upper-bound encoded sizes, part size,
+  local scratch estimate and staging prefix without sending S3 requests. Start
+  one-shot transfers or resumable `UploadJobs` jobs, preserve pause, resume
+  and cancel in the shared Jobs panel, and open Standard archives or
+  detached `.ggi` indexes when creation finishes.
+- [x] Connect [S3 restore](../desktop/src/restore.rs) to the Application API
+  with native AWS profiles. Review the whole archive size, selected bytes,
+  retrieval tier, duration and expiration. Require explicit submission and
+  check S3 by URI and version on relaunch. Keep restore separate from Jobs.
+  Preserve multiple selections from a local or S3 index and verify archive
+  identity and root digest before offering literal extraction.
 
 See the [walkthrough](../README.md#desktop-preview) and
 [checks](../CONTRIBUTING.md#desktop-preview). The current preview keeps
@@ -62,8 +77,6 @@ deferred until after the first release.
 
 ## Remaining work
 
-- [ ] Connect S3 restore commands to the Application API. Keep credentials
-  in the native provider. Share AWS profiles with the CLI.
 - [ ] If the UI adds saved S3 locations, store names, paths or prefixes,
   regions and profile references separately from
   [cross-archive search](10-catalog.md). Resolve each location before
@@ -71,16 +84,12 @@ deferred until after the first release.
 - [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
   pause, resume, cancel, setup, and restore methods used by headless callers.
   Keep retries, safe extraction, and SQLite access in the libraries.
-- [ ] Support choosing S3 output and reviewing full storage estimates before
-  creation. Local creation already warns about temporary staging space.
+- [ ] Support uploading existing local archives from the desktop with the
+  same S3 destination and estimate review flow.
 - [ ] Show persisted retry/error state for S3 jobs when the library exposes
   it, separate from transient action errors.
-- [ ] Preview available content and support multiple selections for
-  cold files. For cold files, show the whole archive size,
-  selected file size, tier and expiration. Require an explicit restore action.
-  Query S3 status by archive URI and version on relaunch. Use literal
-  paths for clicked entries and the shared glob selection for patterns.
-  Keep restore separate from local pause, resume and cancel controls.
+- [ ] Preview available file contents and support the shared glob selection
+  for patterns. Keep clicked paths literal.
 
 ## Acceptance
 

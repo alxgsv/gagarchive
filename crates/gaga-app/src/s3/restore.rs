@@ -204,11 +204,51 @@ impl S3Client {
         token: &crate::CancellationToken,
     ) -> Result<RestorePlan> {
         token.check()?;
-        let mut plan = self.plan_restore(archive, version, options)?;
+        let plan = self.plan_restore(archive, version, options)?;
+        self.submit_restore(archive, version, plan, token, || {})
+    }
+
+    /// Submit only if the object still matches the user's reviewed estimate.
+    /// Pass the original version argument separately from the observed metadata.
+    /// The callback runs after the final HEAD and only when about to send POST,
+    /// so a client can save recovery information before a potentially lost reply.
+    /// An unversioned bucket cannot prevent replacement after the final HEAD.
+    pub fn restore_checked(
+        &self,
+        archive: &S3Uri,
+        requested_version: Option<&str>,
+        reviewed: &ObjectMetadata,
+        options: RestoreOptions,
+        token: &crate::CancellationToken,
+        before_submit: impl FnOnce(),
+    ) -> Result<RestorePlan> {
+        token.check()?;
+        let version = super::pinned_version(requested_version, reviewed.version_id.as_deref());
+        let plan = self.plan_restore(archive, version, options)?;
+        let current = &plan.before.object;
+        if current.version_id != reviewed.version_id
+            || current.etag != reviewed.etag
+            || current.size != reviewed.size
+            || current.storage_class != reviewed.storage_class
+        {
+            return Err(crate::remote::changed());
+        }
+        self.submit_restore(archive, version, plan, token, before_submit)
+    }
+
+    fn submit_restore(
+        &self,
+        archive: &S3Uri,
+        requested_version: Option<&str>,
+        mut plan: RestorePlan,
+        token: &crate::CancellationToken,
+        before_submit: impl FnOnce(),
+    ) -> Result<RestorePlan> {
         token.check()?;
         if plan.action != RestoreAction::WouldRequest {
             return Ok(plan);
         }
+        let options = plan.options;
         let tier = match options.tier {
             RestoreTier::Bulk => Tier::Bulk,
             RestoreTier::Standard => Tier::Standard,
@@ -226,15 +266,17 @@ impl S3Client {
         // the next explicit restore may submit again, after another HEAD.
         let config = aws_sdk_s3::config::Builder::new()
             .retry_config(aws_config::retry::RetryConfig::disabled());
-        let version = plan.before.object.version_id.clone();
+        let version =
+            super::pinned_version(requested_version, plan.before.object.version_id.as_deref());
         plan.action = run(async {
+            before_submit();
             let response = self
                 .s3
                 .get()?
                 .restore_object()
                 .bucket(archive.bucket())
                 .key(archive.key())
-                .set_version_id(version.clone())
+                .set_version_id(version.map(str::to_owned))
                 .restore_request(request)
                 .customize()
                 .config_override(config)

@@ -2,13 +2,19 @@
 use super::{Busy, CreateOptions, Desktop, Request};
 use gaga_app::{
     Compression, JobPhase, OperationContext, PackJobs, PackOptions, Pairing,
-    s3::{AwsOptions, JobStatus as UploadJobStatus, TransferOptions, UploadJobOptions, UploadJobs},
+    s3::{
+        ArchiveClass, AwsOptions, JobStatus as UploadJobStatus, TransferOptions, UploadJobOptions,
+        UploadJobs,
+    },
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, ElementInputHandler, Entity, ExternalPaths,
     FileDropEvent, Focusable, InputHandler, PlatformInput, TestAppContext, Window, point, px, size,
 };
-use gpui_kit::{base::Root, test::TestWindowExt};
+use gpui_kit::{
+    base::Root,
+    test::{TestQueryExt, TestWindowExt},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,12 +34,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(cx: &mut TestAppContext) -> Self {
+        Self::new_sized(cx, 900., 600.)
+    }
+
+    fn new_sized(cx: &mut TestAppContext, width: f32, height: f32) -> Self {
         cx.update(gpui_kit::init);
         cx.update(super::view::init_theme);
         cx.update(super::menu::init);
         let mut content = None;
         let handle = cx.open_window(
-            size(px(900.), px(600.)),
+            size(px(width), px(height)),
             |window, cx: &mut Context<Root>| {
                 let view = cx.new(|cx| Desktop::new(window, cx));
                 content = Some(view.clone());
@@ -467,6 +477,490 @@ fn creation_options_apply_compression_and_external_index(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn s3_creation_estimates_then_uploads_standard_archive_and_opens_it(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "archived").unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    let mut seen = None;
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            seen = Some(install_s3_client_recording(view, client));
+        });
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(
+        &ui,
+        cx,
+        "s3://photos/created.gga",
+        Some("backup"),
+        Some("eu-north-1"),
+    );
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("storage-standard", cx);
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    assert!(server.state.lock().unwrap().events.is_empty());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        let estimate = options.s3_estimate.as_ref().unwrap();
+        assert_eq!(estimate.archive(), "s3://photos/created.gga");
+        assert_eq!(estimate.index(), "s3://photos/created.ggi");
+        assert_eq!(estimate.storage_class, ArchiveClass::Standard);
+        assert!(estimate.max_archive_bytes > 0);
+        assert!(estimate.max_index_bytes > 0);
+        assert!(estimate.part_bytes >= 5 << 20);
+        assert!(estimate.scratch_bytes > 0);
+        assert_eq!(estimate.stage_prefix, "s3://photos/.gaga/jobs/");
+        assert!(!options.resumable);
+        w.click("compression-store", cx);
+        assert!(
+            ui.view
+                .read(cx)
+                .create_options
+                .as_ref()
+                .unwrap()
+                .s3_estimate
+                .is_none()
+        );
+        w.click("compression-auto", cx);
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    assert!(server.state.lock().unwrap().events.is_empty());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.create_options.as_ref().unwrap().s3_estimate.is_some());
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(view.create_options.is_none());
+        let browser = view.browser.as_ref().unwrap();
+        assert_eq!(browser.name, "s3://photos/created.gga");
+        assert_eq!(browser.report.pairing, Pairing::Embedded);
+        assert_eq!(view.page.rows[0].path, "note.txt");
+        let notice = view.notice.as_ref().unwrap();
+        assert!(
+            notice.contains("Created s3://photos/created.gga"),
+            "{notice}"
+        );
+        assert!(notice.contains("Standard"), "{notice}");
+        assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
+    });
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key("created.gga"));
+    assert!(state.objects.contains_key("created.ggi"));
+    assert!(
+        state.objects["created.gga"]
+            .headers
+            .contains("x-amz-storage-class: STANDARD")
+    );
+    assert!(
+        state.objects["created.ggi"]
+            .headers
+            .contains("x-amz-storage-class: STANDARD")
+    );
+    drop(state);
+    let seen = seen.unwrap().lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter().all(|aws| {
+            aws.profile.as_deref() == Some("backup") && aws.region.as_deref() == Some("eu-north-1")
+        }),
+        "{seen:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn s3_creation_defaults_to_deep_archive_and_opens_its_index(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("deep");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("cold.txt"), "cold").unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(&ui, cx, "s3://photos/cold.gga", None, None);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    assert!(server.state.lock().unwrap().events.is_empty());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        let options = view.create_options.as_ref().unwrap();
+        let estimate = options.s3_estimate.as_ref().unwrap();
+        assert_eq!(estimate.storage_class, ArchiveClass::DeepArchive);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let browser = view.browser.as_ref().unwrap();
+        assert_eq!(browser.name, "s3://photos/cold.ggi");
+        assert_eq!(browser.report.pairing, Pairing::Unchecked);
+        assert_eq!(view.page.rows[0].path, "cold.txt");
+        assert!(!view.can_extract());
+        let notice = view.notice.as_ref().unwrap();
+        assert!(notice.contains("Created s3://photos/cold.gga"), "{notice}");
+        assert!(notice.contains("Glacier Deep Archive"), "{notice}");
+        assert!(notice.contains("Opened the .ggi index"), "{notice}");
+        assert!(notice.contains("s3://photos/cold.ggi"), "{notice}");
+    });
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key("cold.gga"));
+    assert!(state.objects.contains_key("cold.ggi"));
+    assert!(
+        state.objects["cold.gga"]
+            .headers
+            .contains("x-amz-storage-class: DEEP_ARCHIVE")
+    );
+    assert!(
+        state.objects["cold.ggi"]
+            .headers
+            .contains("x-amz-storage-class: STANDARD")
+    );
+    assert!(
+        !state.events.iter().any(|event| event == "GET cold.gga"),
+        "{:?}",
+        state.events
+    );
+}
+
+#[gpui_kit::test]
+fn resumable_s3_creation_completes_through_upload_jobs(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("resumable");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "resumable").unwrap();
+    let jobs_dir = root.path().join("jobs");
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    let target_jobs = jobs_dir.clone();
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(target_jobs);
+            install_s3_client(view, client);
+        });
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(&ui, cx, "s3://photos/resumable.gga", None, None);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("resumable", cx);
+        w.click("storage-standard", cx);
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    assert!(server.state.lock().unwrap().events.is_empty());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(
+            ui.view
+                .read(cx)
+                .create_options
+                .as_ref()
+                .unwrap()
+                .s3_estimate
+                .is_some()
+        );
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let browser = view.browser.as_ref().unwrap();
+        assert_eq!(browser.name, "s3://photos/resumable.gga");
+        assert_eq!(browser.report.pairing, Pairing::Embedded);
+        assert!(view.notice.as_ref().unwrap().contains("Created"));
+    });
+    let jobs = UploadJobs::new(&jobs_dir).unwrap().list().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].direct_pack);
+    assert_eq!(jobs[0].phase, JobPhase::Completed);
+    let state = server.state.lock().unwrap();
+    assert!(state.objects.contains_key("resumable.gga"));
+    assert!(state.objects.contains_key("resumable.ggi"));
+}
+
+#[gpui_kit::test]
+fn pausing_an_in_flight_s3_creation_routes_to_upload_jobs(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let (store, id, _) = seed_upload_job(root.path(), &server, None);
+    let ui = Fixture::new(cx);
+    let jobs_dir = root.path().join("jobs");
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(jobs_dir);
+            view.busy = Some(Busy::Running {
+                label: "Creating archive…",
+                token: gaga_app::CancellationToken::default(),
+                progress: gaga_app::Progress::default(),
+                show_bytes: true,
+                job_id: Some(id.clone()),
+                pause_requested: false,
+            });
+        });
+    });
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, cx| view.pause_or_cancel(cx));
+    });
+    cx.run_until_parked();
+    assert!(store.status(&id).unwrap().pause_requested);
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let Some(Busy::Running {
+            job_id,
+            pause_requested,
+            ..
+        }) = &view.busy
+        else {
+            panic!("pause keeps the running creation visible");
+        };
+        assert_eq!(job_id.as_deref(), Some(id.as_str()));
+        assert!(*pause_requested);
+    });
+}
+
+#[gpui_kit::test]
+fn delayed_pause_error_only_updates_the_requesting_job(cx: &mut TestAppContext) {
+    let ui = Fixture::new(cx);
+    let running = |id: &str, pause_requested| Busy::Running {
+        label: "Creating archive…",
+        token: gaga_app::CancellationToken::default(),
+        progress: gaga_app::Progress::default(),
+        show_bytes: true,
+        job_id: Some(id.to_owned()),
+        pause_requested,
+    };
+    for active in [None, Some("next"), Some("original")] {
+        ui.update(cx, |_, cx| {
+            ui.view.update(cx, |view, cx| {
+                // No store forces a pause error. Change the view before its callback runs.
+                view.jobs_dir = None;
+                view.busy = Some(running("original", false));
+                view.pause_or_cancel(cx);
+                if active != Some("original") {
+                    view.busy = active.map(|id| running(id, true));
+                }
+                view.notice = Some("Archive created.".into());
+            });
+        });
+        ui.update(cx, |_, cx| {
+            let view = ui.view.read(cx);
+            if active == Some("original") {
+                assert!(view.notice.as_ref().unwrap().contains("GAGA_JOBS_DIR"));
+            } else {
+                assert_eq!(view.notice.as_deref(), Some("Archive created."));
+            }
+            if let Some(Busy::Running {
+                pause_requested, ..
+            }) = &view.busy
+            {
+                assert_eq!(*pause_requested, active == Some("next"));
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn s3_creation_validates_destination_and_client_errors(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("invalid");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "invalid").unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new(cx);
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(&ui, cx, "s3://photos/invalid.ggi", None, None);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.error.as_ref().unwrap().contains("must end in .gga"));
+        assert!(options.s3_estimate.is_none());
+        let uri = view.create_s3_uri.clone();
+        uri.update(cx, |input, cx| {
+            input.set_value("s3://photos/invalid.gga", w, cx);
+        });
+        ui.view.update(cx, |view, _| {
+            view.s3_client_factory = Some(Arc::new(move |_| {
+                Err(
+                    gaga_app::Error::new(gaga_app::ErrorKind::Unavailable, "AWS request failed")
+                        .with_source(gaga_app::s3::AwsError::MissingRegion),
+                )
+            }));
+        });
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert!(
+            options
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("AWS region missing")
+        );
+    });
+    assert!(server.state.lock().unwrap().events.is_empty());
+}
+
+#[gpui_kit::test]
+fn resumable_s3_estimate_rejects_job_store_inside_source(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().to_path_buf();
+    let jobs_dir = source.join("jobs");
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    let target_jobs = jobs_dir.clone();
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(target_jobs);
+            install_s3_client(view, client);
+        });
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(&ui, cx, "s3://photos/nested.gga", None, None);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("resumable", cx);
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert!(
+            options
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("outside the source tree")
+        );
+    });
+    assert!(!jobs_dir.exists());
+    assert!(server.state.lock().unwrap().events.is_empty());
+}
+
+#[gpui_kit::test]
+fn cancelling_s3_estimate_returns_to_the_creation_panel(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("cancel-estimate");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("note.txt"), "cancelled").unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+    });
+    open_new_archive_for(&ui, cx, &source);
+    configure_s3_creation(&ui, cx, "s3://photos/cancelled.gga", None, None);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+        assert!(matches!(
+            ui.view.read(cx).busy,
+            Some(Busy::Estimating { .. })
+        ));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all_by_label("Cancelling…").len(), 1);
+        assert_eq!(w.find_all_by_label("Estimating…").len(), 1);
+    });
+    cx.run_until_parked();
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert!(options.error.is_some());
+        assert!(view.create_s3_uri.read(cx).focus_handle(cx).is_focused(w));
+    });
+    assert!(server.state.lock().unwrap().events.is_empty());
+}
+
+#[gpui_kit::test]
+fn s3_creation_input_ime_composition_does_not_submit(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("ime");
+    fs::create_dir(&source).unwrap();
+    let ui = Fixture::new(cx);
+    open_new_archive_for(&ui, cx, &source);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("destination-s3", cx);
+        w.render_frame(cx);
+        let input = ui.view.read(cx).create_s3_uri.clone();
+        let mut handler = ElementInputHandler::new(w.find("create-s3-uri").bounds(), input);
+        handler.replace_and_mark_text_in_range(None, "東", Some(1..1), w, cx);
+    });
+    ui.update(cx, |w, cx| {
+        assert!(ui.view.read(cx).create_s3_uri.read(cx).is_composing());
+        w.press("enter", cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.error.is_none());
+        assert!(options.s3_estimate.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn resumable_option_creates_a_completed_pack_job(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
@@ -821,6 +1315,39 @@ fn install_s3_client_recording(
         Ok(client.clone())
     }));
     seen
+}
+
+fn open_new_archive_for(ui: &Fixture, cx: &mut TestAppContext, source: &Path) {
+    ui.update(cx, |w, cx| w.press("cmd-n", cx));
+    let source = source.to_path_buf();
+    cx.simulate_path_prompt_response(move |options| {
+        assert!(options.files && options.directories && !options.multiple);
+        Some(vec![source.clone()])
+    });
+    cx.run_until_parked();
+}
+
+fn configure_s3_creation(
+    ui: &Fixture,
+    cx: &mut TestAppContext,
+    uri: &str,
+    profile: Option<&str>,
+    region: Option<&str>,
+) {
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("destination-s3", cx);
+        w.render_frame(cx);
+        w.input(uri, cx);
+        let profile_input = ui.view.read(cx).create_s3_profile.clone();
+        let region_input = ui.view.read(cx).create_s3_region.clone();
+        profile_input.update(cx, |input, cx| {
+            input.set_value(profile.unwrap_or(""), w, cx);
+        });
+        region_input.update(cx, |input, cx| {
+            input.set_value(region.unwrap_or(""), w, cx);
+        });
+    });
 }
 
 fn seed_pack_job(root: &Path) -> (PackJobs, String, PathBuf) {
@@ -2065,6 +2592,42 @@ fn s3_input_ime_composition_does_not_submit_the_panel(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn job_store_path_check_normalizes_parent_components() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("src");
+    fs::create_dir(&source).unwrap();
+    let inside = source.join("new/../jobs");
+    assert!(
+        super::check_job_store_outside_source(&inside, &source)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("choose a job store outside the source tree")
+    );
+    assert!(!inside.exists() && !source.join("new").exists());
+    let outside = source.join("new/../../outside");
+    let normalized = super::check_job_store_outside_source(&outside, &source).unwrap();
+    assert_eq!(
+        normalized,
+        source
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("outside")
+    );
+    assert!(!source.join("new").exists());
+    #[cfg(unix)]
+    {
+        let link = source.join("link");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let via_link = source.join("new/../link/jobs");
+        assert!(super::check_job_store_outside_source(&via_link, &source).is_err());
+        assert!(!source.join("jobs").exists());
+    }
+}
+
+#[test]
 fn s3_location_parse_trims_optional_aws_settings_and_validates_extension() {
     let location =
         super::S3Location::parse(" s3://photos/online.gga ", " backup ", " eu-west-1 ").unwrap();
@@ -2078,6 +2641,15 @@ fn s3_location_parse_trims_optional_aws_settings_and_validates_extension() {
     for invalid in ["", "https://photos/album.gga", "s3://photos/notes.txt"] {
         assert!(
             super::S3Location::parse(invalid, "", "").is_err(),
+            "{invalid}"
+        );
+    }
+    let destination =
+        super::S3Location::parse_archive_destination("s3://photos/out.gga", "", "").unwrap();
+    assert_eq!(destination.uri.key(), "out.gga");
+    for invalid in ["s3://photos/out.ggi", "s3://photos/out.GGA", "s3://photos/"] {
+        assert!(
+            super::S3Location::parse_archive_destination(invalid, "", "").is_err(),
             "{invalid}"
         );
     }
@@ -2103,4 +2675,479 @@ fn appearance_changes_keep_the_open_archive_and_search(cx: &mut TestAppContext) 
             assert!(view.filter.read(cx).focus_handle(cx).is_focused(w));
         });
     }
+}
+
+#[gpui_kit::test]
+fn independent_restore_does_not_bind_the_open_sibling_index(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new_sized(cx, 680., 480.);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin))
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/selection.ggi", cx);
+        w.press("enter", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.press("down", cx);
+        w.press("shift-down", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![0, 1]);
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/selection.gga", cx);
+        let version = ui.view.read(cx).s3_version.clone();
+        version.update(cx, |input, cx| input.set_value("older", w, cx));
+        w.render_frame(cx);
+        w.click("s3-restore", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(panel.status.as_ref().unwrap().object.size, 301);
+        assert!(panel.target.selected().is_none());
+        w.press("escape", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![0, 1]);
+    });
+    let trace = origin.trace();
+    let last = trace.last().unwrap();
+    assert_eq!(last.method, "HEAD");
+    assert!(last.path.contains("versionId=older"));
+    assert!(trace.iter().all(|r| r.method != "POST"));
+}
+
+#[gpui_kit::test]
+fn restore_review_is_read_only_and_relaunch_recovers_the_pinned_selection(cx: &mut TestAppContext) {
+    use gaga_app::s3::{RestoreState, RestoreTier};
+    let origin = crate::test_support::fixture::Server::start();
+    let bookmarks = tempfile::tempdir().unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = Some(bookmarks.path().to_owned());
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/selection.ggi", cx);
+        let profile = ui.view.read(cx).s3_profile.clone();
+        profile.update(cx, |input, cx| input.set_value("restore-role", w, cx));
+        w.press("enter", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("shift-down", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![2, 3]);
+        assert!(!ui.view.read(cx).can_extract());
+        w.click("index-restore", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(panel.target.uri, "s3://photos/selection.gga");
+        assert!(panel.target.version.is_none());
+        assert_eq!(
+            panel.status.as_ref().unwrap().object.version_id.as_deref(),
+            Some("original")
+        );
+        assert_eq!(panel.target.selected(), Some((2, 2)));
+        let status = panel.status.as_ref().unwrap();
+        assert_eq!(status.object.size, 716);
+        assert_eq!(status.state, RestoreState::Cold);
+        assert_eq!(panel.options.tier, RestoreTier::Bulk);
+        assert_eq!(panel.options.days, 1);
+        w.press("enter", cx);
+        w.press("escape", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![2, 3]);
+        w.render_frame(cx);
+        w.click("index-restore", cx);
+    });
+    let trace = origin.trace();
+    assert!(
+        trace
+            .iter()
+            .all(|r| (r.method == "GET" && r.path.contains(".ggi"))
+                || (r.method == "HEAD" && r.path.contains("selection.gga")))
+    );
+    assert_eq!(fs::read_dir(bookmarks.path()).unwrap().count(), 0);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("restore-standard", cx);
+        w.click("restore-more", cx);
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(
+            panel.status.as_ref().unwrap().state,
+            RestoreState::Restoring
+        );
+        assert!(!panel.can_submit());
+        w.click("restore-refresh", cx);
+    });
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert_eq!(
+            view.restores.bookmarks[0].state,
+            Some(RestoreState::Restoring)
+        );
+        w.press("escape", cx);
+    });
+    let saved = fs::read_dir(bookmarks.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let json = fs::read_to_string(&saved).unwrap();
+    assert!(json.contains("original") && json.contains("restore-role"));
+    assert!(!json.contains("TESTKEY") && !json.contains("fixtureOnly") && !json.contains("p/x"));
+    let trace = origin.trace();
+    let post = trace.iter().find(|r| r.method == "POST").unwrap();
+    assert!(post.path.contains("versionId=original"));
+    let xml = post.restore_xml.as_ref().unwrap();
+    assert!(xml.contains("<Days>2</Days>") && xml.contains("<Tier>Standard</Tier>"));
+    let before_restart = trace.len();
+    origin
+        .restored
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut seen = None;
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            *view = Desktop::new(w, cx);
+            view.restores.dir = Some(bookmarks.path().to_owned());
+            seen = Some(install_s3_client_recording(
+                view,
+                crate::test_support::client(&origin),
+            ));
+            view.load_restores(cx);
+        });
+    });
+    assert_eq!(origin.trace().len(), before_restart + 1);
+    assert_eq!(origin.trace().last().unwrap().method, "HEAD");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            ui.view.read(cx).restores.bookmarks[0].state,
+            Some(RestoreState::Restored)
+        );
+        w.click("restore-list", cx);
+        w.render_frame(cx);
+        w.click("restore-review-0", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert!(
+            panel
+                .status
+                .as_ref()
+                .unwrap()
+                .expiration()
+                .unwrap()
+                .contains("2099")
+        );
+        assert!(!panel.can_submit());
+        w.click("restore-open", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.restores.panel.is_none());
+        assert_eq!(view.selected_ids(), vec![2, 3]);
+        assert_eq!(view.page.total, 2);
+        assert_eq!(view.page.rows[0].path, "p/x");
+        assert!(view.focus.is_focused(w));
+        w.press("down", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![2, 3]);
+        w.press("enter", cx);
+    });
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().to_owned();
+    cx.simulate_path_prompt_response(move |_| Some(vec![path]));
+    cx.run_until_parked();
+    assert_eq!(fs::read(out.path().join("p/x")).unwrap(), b"x");
+    assert_eq!(fs::read(out.path().join("p/y")).unwrap(), b"y");
+    assert!(!out.path().join("p-").exists());
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("show-all", cx);
+        assert_eq!(ui.view.read(cx).page.total, 5);
+        w.click("restore-list", cx);
+        w.render_frame(cx);
+        w.click("restore-forget-0", cx);
+    });
+    assert!(!saved.exists());
+    assert!(
+        seen.unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|aws| aws.profile.as_deref() == Some("restore-role"))
+    );
+    let trace = origin.trace();
+    assert_eq!(trace.iter().filter(|r| r.method == "POST").count(), 1);
+    assert!(
+        trace[before_restart..]
+            .iter()
+            .all(|r| r.path.contains("versionId=original"))
+    );
+}
+
+#[gpui_kit::test]
+fn restore_from_uri_handles_expiration_and_lost_responses_without_resubmission(
+    cx: &mut TestAppContext,
+) {
+    use gaga_app::s3::RestoreState;
+    let origin = crate::test_support::fixture::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = Fixture::new_sized(cx, 680., 480.);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = Some(dir.path().to_owned());
+        });
+    });
+    for (name, expected) in [
+        ("online", RestoreState::Online),
+        ("past", RestoreState::Expired),
+        ("lost", RestoreState::Cold),
+    ] {
+        ui.update(cx, |w, cx| {
+            w.press("cmd-shift-o", cx);
+            w.input(&format!("s3://photos/{name}.gga"), cx);
+            let version = ui.view.read(cx).s3_version.clone();
+            version.update(cx, |input, cx| input.set_value("original", w, cx));
+            w.render_frame(cx);
+            w.click("s3-restore", cx);
+        });
+        ui.update(cx, |w, cx| {
+            w.render_frame(cx);
+            let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+            assert_eq!(panel.status.as_ref().unwrap().state, expected);
+            assert_eq!(panel.can_submit(), name != "online");
+            if name == "lost" {
+                w.click("restore-request", cx);
+            } else {
+                w.press("escape", cx);
+            }
+        });
+    }
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        let error = panel.error.as_deref().unwrap();
+        assert!(error.contains("Refresh status") && !error.contains("fixtureOnly"));
+        assert!(panel.target.file.as_ref().unwrap().exists());
+        assert!(!panel.can_submit());
+        w.press("enter", cx);
+        w.click("restore-refresh", cx);
+    });
+    let trace = origin.trace();
+    assert!(trace.iter().all(|r| r.path.contains("versionId=original")));
+    assert_eq!(trace.iter().filter(|r| r.method == "POST").count(), 1);
+    assert_eq!(trace.last().unwrap().method, "HEAD");
+}
+
+#[gpui_kit::test]
+fn restore_local_index_checks_the_archive_and_counts_overlapping_selections_once(
+    cx: &mut TestAppContext,
+) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    ui.open(cx, "multipage.ggi");
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin))
+        });
+        w.press("down", cx);
+        w.press("space", cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("space", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![0, 2]);
+        w.render_frame(cx);
+        w.click("index-restore", cx);
+        w.render_frame(cx);
+        assert!(origin.trace().is_empty());
+        w.input("s3://photos/lifecycle.gga", cx);
+        w.press("enter", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert!(!panel.can_submit());
+        assert!(panel.error.as_ref().unwrap().contains("does not match"));
+        w.click("restore-edit", cx);
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        assert!(view.s3_open.as_ref().unwrap().restore_index);
+        let uri = view.s3_uri.clone();
+        let profile = view.s3_profile.clone();
+        uri.update(cx, |input, cx| {
+            input.set_value("s3://photos/selection.gga", w, cx)
+        });
+        profile.update(cx, |input, cx| input.set_value("restore-profile", w, cx));
+        w.click("s3-restore", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(panel.target.selected(), Some((2, 2)));
+        assert_eq!(panel.target.profile.as_deref(), Some("restore-profile"));
+        assert!(panel.can_submit());
+        w.press("escape", cx);
+        assert_eq!(ui.view.read(cx).selected_ids(), vec![0, 2]);
+    });
+    assert_eq!(origin.trace().len(), 2);
+    assert!(origin.trace().iter().all(|r| r.method == "HEAD"));
+}
+
+#[gpui_kit::test]
+fn restore_preflight_errors_allow_a_fresh_review_without_a_bookmark(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = Some(dir.path().into());
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/replaceable.gga", cx);
+        w.render_frame(cx);
+        w.click("s3-restore", cx);
+    });
+    origin
+        .restored
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let view = ui.view.read(cx);
+        let panel = view.restores.panel.as_ref().unwrap();
+        assert!(panel.error.as_ref().unwrap().contains("changed"));
+        assert!(panel.warning.is_none() && panel.target.file.is_none());
+        assert!(view.restores.bookmarks.is_empty());
+        w.click("restore-refresh", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(
+            panel.status.as_ref().unwrap().object.etag.as_deref(),
+            Some("\"v2\"")
+        );
+        ui.view.update(cx, |view, _| {
+            view.s3_client_factory = Some(Arc::new(|_| {
+                Err(gaga_app::Error::new(
+                    gaga_app::ErrorKind::Unavailable,
+                    "test client",
+                ))
+            }));
+        });
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert!(panel.error.is_some() && panel.warning.is_none() && panel.target.file.is_none());
+        w.click("restore-edit", cx);
+        assert!(ui.view.read(cx).s3_open.is_some());
+    });
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(origin.trace().iter().all(|r| r.method == "HEAD"));
+}
+
+#[gpui_kit::test]
+fn restore_edit_keeps_only_explicit_versions_and_skips_a_now_available_archive(
+    cx: &mut TestAppContext,
+) {
+    let origin = crate::test_support::fixture::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = Some(dir.path().into());
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/lifecycle.gga", cx);
+        w.render_frame(cx);
+        w.click("s3-restore", cx);
+    });
+    for version in ["", "original"] {
+        ui.update(cx, |w, cx| {
+            w.render_frame(cx);
+            w.click("restore-edit", cx);
+            w.render_frame(cx);
+            let field = ui.view.read(cx).s3_version.clone();
+            assert_eq!(field.read(cx).value().as_ref(), version);
+            field.update(cx, |input, cx| input.set_value("original", w, cx));
+            w.click("s3-restore", cx);
+        });
+    }
+    origin
+        .restored
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.restores.panel.as_ref().unwrap();
+        assert!(panel.status.as_ref().unwrap().state.available());
+        assert!(panel.warning.is_none() && panel.target.file.is_none());
+        assert!(view.restores.bookmarks.is_empty());
+    });
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(origin.trace().iter().all(|r| r.method == "HEAD"));
+}
+
+#[gpui_kit::test]
+fn restore_retry_clears_the_previous_bookmark_warning(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = None;
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/lost.gga", cx);
+        w.render_frame(cx);
+        w.click("s3-restore", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert!(panel.error.is_some() && panel.warning.is_some());
+        assert_eq!(panel.target.observed_version(), Some("original"));
+        ui.view.update(cx, |view, _| {
+            view.restores.dir = Some(dir.path().to_owned())
+        });
+        w.click("restore-refresh", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("restore-request", cx);
+    });
+    ui.update(cx, |_, cx| {
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert!(panel.target.file.as_ref().unwrap().exists());
+        assert!(panel.warning.is_none());
+        assert!(panel.error.is_some());
+    });
 }
