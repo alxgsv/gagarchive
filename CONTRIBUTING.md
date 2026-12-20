@@ -71,10 +71,14 @@ features. [GPUI Kit](https://github.com/longbridge/gpui-kit) re-exports
 [GPUI](https://github.com/zed-industries/gpui) and provides the controls,
 icons and test harness. The [window](desktop/src/main.rs) runs archive I/O
 on background tasks. The [view](desktop/src/view.rs) renders the current
-page and handles input in Rust. The [application menu](desktop/src/menu.rs)
-shares actions with keyboard shortcuts. On macOS, [AppKit](desktop/src/macos.rs)
-supplies the accent color and file type icons. Icon lookups use the extension
-or folder type and never access an entry on disk.
+page and handles input in Rust. [Shared styles](desktop/src/view/style.rs)
+define the palette and the dialog, card and button helpers every panel uses.
+GPUI Kit bundles only some icons and draws nothing for the rest, so add any
+others to [the asset list](desktop/src/assets.rs). The
+[application menu](desktop/src/menu.rs) shares actions with keyboard
+shortcuts. On macOS, [AppKit](desktop/src/macos.rs) supplies file type icons
+and the accent color, which marks focus, selection and switches. Icon lookups
+use the extension or folder type and never access an entry on disk.
 
 On macOS with Xcode and Rust 1.100 or newer, run the following commands
 after the workspace tests.

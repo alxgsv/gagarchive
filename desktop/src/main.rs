@@ -1,3 +1,4 @@
+mod assets;
 mod browser;
 mod errors;
 mod locations;
@@ -2714,7 +2715,7 @@ impl Drop for Desktop {
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::AppAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             view::init_theme(cx);
@@ -2737,7 +2738,7 @@ fn main() {
                 window_min_size: Some(size(px(680.), px(480.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Gagarchive".into()),
-                    traffic_light_position: Some(point(px(16.), px(19.))),
+                    traffic_light_position: Some(point(px(16.), px(16.))),
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 ..gpui_kit::component::TitleBar::window_options()

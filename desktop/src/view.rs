@@ -1,6 +1,7 @@
 mod locations;
 mod restore;
 mod setup;
+mod style;
 use super::{
     Busy, Compression, CreateOptions, Desktop, JobAction, JobsView, Pairing, Request, Row,
 };
@@ -12,17 +13,33 @@ use gpui_kit::{
     assets::IconName,
     base::Selectable as _,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme, TitleBar,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, Disableable as _, Icon, Placement, Sizable as _, Theme, TitleBar,
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         input::Input,
+        progress::Progress,
         scroll::ScrollableElement as _,
+        switch::Switch,
         v_flex,
     },
     prelude::FluentBuilder as _,
     *,
 };
-use std::sync::{Arc, LazyLock};
+use std::{
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
+use style::*;
+pub use style::{init_theme, set_appearance};
+
+/// The frame around the sheet: title bar height, sidebar widths, and the
+/// window width below which the sidebar folds to icons. The folded sidebar
+/// still clears the macOS window buttons.
+const TITLE_HEIGHT: f32 = 46.;
+const SIDEBAR_WIDTH: f32 = 208.;
+const RAIL_WIDTH: f32 = 76.;
+const RAIL_BELOW: f32 = 860.;
+const SHEET_MARGIN: f32 = 8.;
 
 static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -37,40 +54,6 @@ static LAKE: LazyLock<Arc<Image>> = LazyLock::new(|| {
         include_bytes!("../icons/lake.svg").to_vec(),
     ))
 });
-
-pub fn init_theme(cx: &mut App) {
-    set_appearance(cx.window_appearance(), cx);
-}
-
-pub fn set_appearance(appearance: WindowAppearance, cx: &mut App) {
-    Theme::change(appearance, None, cx);
-    Theme::update(cx, |theme| {
-        let dark = theme.is_dark();
-        let color = |day, night| Hsla::from(rgb(if dark { night } else { day }));
-        #[cfg(target_os = "macos")]
-        let accent = super::macos::accent().unwrap_or_else(|| color(0x007aff, 0x0a84ff));
-        #[cfg(not(target_os = "macos"))]
-        let accent = color(0x007aff, 0x0a84ff);
-        theme.font_family = ".SystemUIFont".into();
-        theme.radius = px(7.);
-        let c = &mut theme.colors;
-        c.background = color(0xffffff, 0x1e1e1e);
-        c.foreground = color(0x202022, 0xf3f3f5);
-        c.muted_foreground = color(0x68686d, 0xb3b3ba);
-        c.title_bar = color(0xf5f5f6, 0x303032);
-        c.sidebar = color(0xf9f9fa, 0x262628);
-        c.border = color(0xdcdcdf, 0x424246);
-        c.input = color(0xd4d4d6, 0x505053);
-        c.button_primary = accent;
-        c.button_primary_hover = accent.blend(black().opacity(0.08));
-        c.button_primary_active = accent.blend(black().opacity(0.18));
-        // Light accent colors (especially yellow) need a dark label.
-        let rgb = accent.to_rgb();
-        let brightness = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
-        c.button_primary_foreground = if brightness > 0.6 { black() } else { white() };
-        c.ring = accent;
-    });
-}
 
 pub(super) fn job_controls(
     job: &PackJobStatus,
@@ -187,6 +170,54 @@ pub(super) fn bytes(value: u64) -> String {
     unreachable!()
 }
 
+/// The directory part of a path, up to and including its last slash.
+fn parent_range(path: &str) -> Range<usize> {
+    0..path.rfind('/').map_or(0, |slash| slash + 1)
+}
+
+fn danger_button(id: String, label: &'static str, cx: &App) -> Button {
+    let danger = cx.theme().danger;
+    button(id, label).custom(
+        ButtonCustomVariant::new(cx)
+            .color(cx.theme().transparent)
+            .foreground(danger)
+            .hover(danger.opacity(0.12))
+            .active(danger.opacity(0.2)),
+    )
+}
+
+/// Capitalizes a job phase or kind shared with the command line.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn percent(done: f64, total: f64) -> f32 {
+    if total > 0. {
+        (done / total * 100.).clamp(0., 100.) as f32
+    } else {
+        0.
+    }
+}
+
+/// A job from either store, ready to draw.
+struct JobRow {
+    id: String,
+    icon: IconName,
+    name: String,
+    detail: String,
+    phase: &'static str,
+    status: &'static str,
+    progress: String,
+    done: f32,
+    running: bool,
+    pausing: bool,
+    controls: (bool, bool, bool),
+}
+
 impl Desktop {
     fn file_icon(&self, row: &Row, size: f32, tint: Hsla) -> AnyElement {
         let directory = row.directory;
@@ -212,1282 +243,193 @@ impl Desktop {
         fallback()
     }
 
-    fn open_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("open")
-            .disabled(self.is_locked())
-            .on_click(cx.listener(|this, _, window, cx| this.choose(Request::Open, window, cx)))
-    }
-
-    fn s3_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("open-s3")
-            .disabled(self.is_locked())
-            .on_click(cx.listener(|this, _, window, cx| this.open_s3_panel(window, cx)))
-    }
-
-    fn new_archive_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("new-archive")
-            .disabled(self.is_locked())
-            .on_click(cx.listener(|this, _, window, cx| this.new_archive(window, cx)))
-    }
-
-    fn jobs_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("jobs")
-            .disabled(self.is_locked())
-            .on_click(cx.listener(|this, _, window, cx| this.open_jobs(window, cx)))
-    }
-
-    fn compression_button(
+    /// A sidebar action. The folded sidebar shows the icon and moves the name
+    /// to a tooltip.
+    fn nav(
         &self,
         id: &'static str,
+        icon: IconName,
         label: &'static str,
-        value: Compression,
-        cx: &Context<Self>,
+        keys: &'static str,
+        rail: bool,
+        cx: &App,
     ) -> Button {
-        let selected = self
-            .create_options
-            .as_ref()
-            .is_some_and(|options| options.compression == value);
-        Button::new(id)
-            .secondary()
+        let locked = self.is_locked();
+        let button = Button::new(id)
+            .ghost()
             .small()
-            .rounded(px(6.))
-            .selected(selected)
-            .disabled(self.busy.is_some())
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(options) = &mut this.create_options
-                    && options.compression != value
-                {
-                    options.compression = value;
-                    options.s3_estimate = None;
-                    options.error = None;
-                    cx.notify();
-                }
-            }))
-    }
-
-    fn storage_class_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: ArchiveClass,
-        cx: &Context<Self>,
-    ) -> Button {
-        let selected = self
-            .create_options
-            .as_ref()
-            .is_some_and(|options| options.s3_storage_class == value);
-        Button::new(id)
-            .secondary()
-            .small()
-            .rounded(px(6.))
-            .selected(selected)
-            .disabled(self.busy.is_some())
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(options) = &mut this.create_options
-                    && options.s3_storage_class != value
-                {
-                    options.s3_storage_class = value;
-                    options.s3_estimate = None;
-                    options.error = None;
-                    cx.notify();
-                }
-            }))
-    }
-
-    fn creation_s3_section(
-        &self,
-        options: &CreateOptions,
-        busy: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let estimate = options.s3_estimate.as_ref();
-        let destination_hint = if options.is_upload() {
-            "Enter a .gga key or keep the filename with s3://my-archive/archives/"
-        } else {
-            "Example: s3://my-archive/archives/photos.2024.gga"
-        };
-        let line = |label: &'static str, value: String| {
-            h_flex()
-                .items_start()
-                .gap_2()
-                .text_size(px(11.))
-                .child(
-                    div()
-                        .w(px(78.))
-                        .flex_shrink_0()
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                )
-                .child(div().flex_1().min_w_0().child(value))
-        };
-        v_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex().justify_between()
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child("S3 archive destination"))
-                            .child(self.saved_button(cx)),
-                    )
-                    .child(
-                        Input::new(&self.create_s3_uri)
-                            .id("create-s3-uri")
-                            .aria_label("S3 archive destination")
-                            .small()
-                            .h(px(27.))
-                            .disabled(busy),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(destination_hint),
-                    ),
-            )
+            .rounded(px(7.))
+            .disabled(locked);
+        if rail {
+            return button
+                .size(px(32.))
+                .icon(icon)
+                .tooltip(label)
+                .tooltip_placement(Placement::Right);
+        }
+        let fade = if locked { 0.5 } else { 1. };
+        let (tint, hint) = (
+            cx.theme().muted_foreground.opacity(fade),
+            dim(cx).opacity(fade),
+        );
+        button
+            .w_full()
+            .h(px(30.))
+            .px(px(8.))
+            .accessibility_label(label)
             .child(
                 h_flex()
-                    .gap_3()
-                    .items_start()
+                    .w_full()
+                    .gap(px(9.))
+                    .child(Icon::new(icon).with_size(px(15.)).text_color(tint))
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("AWS profile"),
-                            )
-                            .child(
-                                Input::new(&self.create_s3_profile)
-                                    .id("create-s3-profile")
-                                    .aria_label("AWS profile")
-                                    .small()
-                                    .h(px(27.))
-                                    .disabled(busy),
-                            ),
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(label),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("AWS region"),
-                            )
-                            .child(
-                                Input::new(&self.create_s3_region)
-                                    .id("create-s3-region")
-                                    .aria_label("AWS region")
-                                    .small()
-                                    .h(px(27.))
-                                    .disabled(busy),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Archive storage class"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(self.storage_class_button(
-                                "storage-deep",
-                                "Deep Archive",
-                                ArchiveClass::DeepArchive,
-                                cx,
-                            ))
-                            .child(self.storage_class_button(
-                                "storage-standard",
-                                "Standard",
-                                ArchiveClass::Standard,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "The sibling .ggi index is always published in Standard storage. \
-                                 Leave profile and region blank to use the AWS environment and SDK configuration.",
-                            ),
-                    ),
-            )
-            .when_some(estimate, |section, estimate| {
-                let bound = if options.is_upload() { "" } else { "≤ " };
-                section.child(
-                    v_flex()
-                        .p_3()
-                        .gap_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Transfer estimate"),
-                        )
-                        .child(line(
-                            "Archive",
-                            format!(
-                                "{} ({}, {})",
-                                estimate.archive(),
-                                archive_class_label(estimate.storage_class),
-                                estimate.storage_class.as_str()
-                            ),
-                        ))
-                        .child(line(
-                            "Index",
-                            format!("{} (STANDARD)", estimate.index()),
-                        ))
-                        .child(line(
-                            if options.is_upload() { "Size" } else { "Encoded size" },
-                            format!(
-                                "{bound}{} archive · {bound}{} index",
-                                bytes(estimate.max_archive_bytes),
-                                bytes(estimate.max_index_bytes)
-                            ),
-                        ))
-                        .child(line("Part size", bytes(estimate.part_bytes)))
-                        .child(line("Local scratch", bytes(estimate.scratch_bytes)))
-                        .child(line("Stage prefix", estimate.stage_prefix.clone())),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn creation_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
-        let Some(options) = &self.create_options else {
-            return div().into_any_element();
-        };
-        let theme = cx.theme();
-        let busy = self.busy.is_some();
-        let estimating = matches!(self.busy, Some(Busy::Estimating { .. }));
-        let estimating_cancelled = matches!(
-            &self.busy,
-            Some(Busy::Estimating { token }) if token.check().is_err()
-        );
-        let s3 = options.is_s3();
-        let upload = options.is_upload();
-        let job_store_available = self.jobs_dir.is_some();
-        let source_name = options
-            .source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("selection");
-        let source_path = options.source.to_string_lossy().into_owned();
-        let compression_hint = match options.compression {
-            Compression::Auto => "Samples files and compresses only when it saves space.",
-            Compression::Store => "Stores files without compression.",
-            Compression::Zstandard => "Always compresses with Zstandard.",
-        };
-        let index_hint = if options.external_index {
-            "Creates a sibling .ggi index for browsing the archive while offline."
-        } else {
-            "The archive stores an embedded index only."
-        };
-        let destination_hint = if s3 {
-            "Uploads directly to S3 and always publishes a sibling .ggi index in Standard storage."
-        } else {
-            "Writes an archive file to a local folder."
-        };
-        let action_label = if estimating {
-            "Estimating…"
-        } else if s3 {
-            if options.s3_estimate.is_some() {
-                if upload {
-                    "Start Upload"
-                } else {
-                    "Start S3 Creation"
-                }
-            } else {
-                "Review Estimate"
-            }
-        } else {
-            "Choose Destination…"
-        };
-        v_flex()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(black().opacity(0.15))
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .id("creation-panel")
-                    .w(px(if s3 { 460. } else { 380. }))
-                    .max_h(max_height)
-                    .p_5()
-                    .gap_3()
-                    .rounded_lg()
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if upload { "Upload Archive to S3" } else { "New Archive" }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .child(format!("Source: {source_name}")),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(source_path),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .id("creation-body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .gap_3()
-                            .pr_1()
-                            .when(upload, |panel| {
-                                panel.child(div().text_size(px(12.)).child(
-                                    "Uploads the entire .gga unchanged and publishes a copy of its embedded index.",
-                                ))
-                            })
-                            .when(!upload, |panel| panel.child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Destination"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("destination-local")
-                                                    .secondary()
-                                                    .small()
-                                                    .rounded(px(6.))
-                                                    .selected(!s3)
-                                                    .disabled(busy)
-                                                    .label("Local file")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.select_creation_destination(
-                                                                false, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("destination-s3")
-                                                    .secondary()
-                                                    .small()
-                                                    .rounded(px(6.))
-                                                    .selected(s3)
-                                                    .disabled(busy)
-                                                    .label("S3 archive")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.select_creation_destination(
-                                                                true, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(theme.muted_foreground)
-                                            .child(destination_hint),
-                                    ),
-                            ))
-                            .when(s3, |panel| {
-                                panel.child(self.creation_s3_section(options, busy, cx))
-                            })
-                            .when(!upload, |panel| panel.child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Compression"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(self.compression_button(
-                                                "compression-auto",
-                                                "Auto",
-                                                Compression::Auto,
-                                                cx,
-                                            ))
-                                            .child(self.compression_button(
-                                                "compression-store",
-                                                "Store",
-                                                Compression::Store,
-                                                cx,
-                                            ))
-                                            .child(self.compression_button(
-                                                "compression-zstd",
-                                                "Zstandard",
-                                                Compression::Zstandard,
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(theme.muted_foreground)
-                                            .child(compression_hint),
-                                    ),
-                            ))
-                            .when(!s3, |panel| {
-                                panel.child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("external-index")
-                                                .secondary()
-                                                .small()
-                                                .rounded(px(6.))
-                                                .selected(options.external_index)
-                                                .disabled(busy)
-                                                .label(if options.external_index {
-                                                    "External .ggi index: on"
-                                                } else {
-                                                    "External .ggi index: off"
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(options) =
-                                                        &mut this.create_options
-                                                    {
-                                                        options.external_index =
-                                                            !options.external_index;
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(theme.muted_foreground)
-                                                .child(index_hint),
-                                        ),
-                                )
-                            })
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("resumable")
-                                            .secondary()
-                                            .small()
-                                            .rounded(px(6.))
-                                            .selected(options.resumable)
-                                            .disabled(busy || !job_store_available)
-                                            .label(if !job_store_available {
-                                                "Resumable: unavailable"
-                                            } else if options.resumable {
-                                                "Resumable: on"
-                                            } else {
-                                                "Resumable: off"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.jobs_dir.is_some()
-                                                    && let Some(options) =
-                                                        &mut this.create_options
-                                                {
-                                                    options.resumable = !options.resumable;
-                                                    options.s3_estimate = None;
-                                                    options.error = None;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(theme.muted_foreground)
-                                            .child(if !job_store_available {
-                                                "Set GAGA_JOBS_DIR to use resumable jobs."
-                                            } else if options.resumable {
-                                                if s3 {
-                                                    "Keeps the S3 upload resumable from the shared Jobs panel."
-                                                } else {
-                                                    "Checkpoints each entry in the shared job store so you can pause and resume from Jobs."
-                                                }
-                                            } else if s3 {
-                                                "Runs a one-shot S3 transfer when started."
-                                            } else {
-                                                "Writes the archive in a temporary location and publishes it when finished."
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(if s3 && options.s3_estimate.is_some() {
-                                        "Reserve the local scratch space shown above. The archive and sibling .ggi are uploaded directly to S3."
-                                    } else if s3 {
-                                        "Reviewing the estimate shows archive, index and local scratch space. No S3 requests are sent."
-                                    } else {
-                                        "Packing uses temporary space next to the destination. Keep room for a staging copy."
-                                    }),
-                            ),
-                    )
-                    .when_some(options.error.as_ref(), |panel, error| {
-                        panel.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .text_color(theme.danger)
-                                .child(error.clone()),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("create-cancel")
-                                    .small()
-                                    .label(if estimating_cancelled {
-                                        "Cancelling…"
-                                    } else {
-                                        "Cancel"
-                                    })
-                                    .disabled(busy && (!estimating || estimating_cancelled))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if matches!(this.busy, Some(Busy::Estimating { .. })) {
-                                            this.pause_or_cancel(cx);
-                                        } else {
-                                            this.cancel_creation(window, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("create-destination")
-                                    .primary()
-                                    .small()
-                                    .rounded(px(7.))
-                                    .label(action_label)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_creation(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn s3_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
-        let Some(panel) = &self.s3_open else {
-            return div().into_any_element();
-        };
-        if let Some(step) = &panel.setup {
-            return self.setup_panel(step, panel.error.as_deref(), max_height, cx);
-        }
-        if let Some(folder) = &panel.folder {
-            return self.folder_panel(folder, max_height, cx);
-        }
-        let browsing = self
-            .s3_uri
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<gaga_app::s3::S3Uri>()
-            .is_ok_and(|uri| uri.key().is_empty() || uri.key().ends_with('/'));
-        let theme = cx.theme();
-        let busy = self.busy.is_some();
-        v_flex()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(black().opacity(0.15))
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .id("s3-panel")
-                    .w(px(460.))
-                    .max_h(max_height)
-                    .overflow_y_scroll()
-                    .p_5()
-                    .gap_3()
-                    .rounded_lg()
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex().gap_2()
-                                    .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD)
-                                        .child(if panel.restore_index { "Restore from Index" } else { "Open S3 Location" }))
-                                    .child(self.saved_button(cx))
-                                    .child(self.save_button(cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        if panel.restore_index {
-                                            "Browse a folder or enter the matching .gga to review your selection."
-                                        } else {
-                                            "Browse a bucket or folder, or open a .gga archive or .ggi index."
-                                        },
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("S3 location"),
-                            )
-                            .child(
-                                Input::new(&self.s3_uri)
-                                    .id("s3-uri")
-                                    .aria_label("S3 location")
-                                    .small()
-                                    .h(px(27.))
-                                    .disabled(busy),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child("For folders, use s3://my-archive/archives/ with a trailing slash."),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Version ID"),
-                            )
-                            .child(
-                                Input::new(&self.s3_version)
-                                    .id("s3-version")
-                                    .aria_label("S3 version ID")
-                                    .small()
-                                    .h(px(27.))
-                                    .disabled(busy),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_start()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("AWS profile"),
-                                    )
-                                    .child(
-                                        Input::new(&self.s3_profile)
-                                            .id("s3-profile")
-                                            .aria_label("AWS profile")
-                                            .small()
-                                            .h(px(27.))
-                                            .disabled(busy),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("AWS region"),
-                                    )
-                                    .child(
-                                        Input::new(&self.s3_region)
-                                            .id("s3-region")
-                                            .aria_label("AWS region")
-                                            .small()
-                                            .h(px(27.))
-                                            .disabled(busy),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Leave profile and region blank to use the AWS environment \
-                                 and SDK configuration. Opening never requests restoration.",
-                            ),
-                    )
-                    .when_some(panel.error.as_ref(), |card, error| {
-                        card.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.danger)
-                                .child(error.clone()),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .when(!panel.restore_index, |row| row
-                                .child(Button::new("s3-setup").small().ghost().label("Set Up AWS…")
-                                    .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))))
-                                .child(div().flex_1()))
-                            .child(
-                                Button::new("s3-cancel")
-                                    .small()
-                                    .label("Cancel")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_s3_panel(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("s3-restore")
-                                    .small()
-                                    .label("Restore…")
-                                    .disabled(busy || browsing)
-                                    .tooltip("Check archive status and review restore options")
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| this.review_restore(w, cx)),
-                                    ),
-                            )
-                            .when(!panel.restore_index || browsing, |row| row.child(
-                                Button::new("s3-open")
-                                    .primary()
-                                    .small()
-                                    .rounded(px(7.))
-                                    .label(if browsing { "Browse" } else { "Open" })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_s3(window, cx);
-                                    })),
-                            )),
-                    )
-                    .when(!panel.restore_index && !self.restores.bookmarks.is_empty(), |card| {
-                        card.child(self.restore_bookmarks(cx))
+                    .when(cfg!(target_os = "macos"), |row| {
+                        row.child(div().text_size(px(11.)).text_color(hint).child(keys))
                     }),
             )
-            .into_any_element()
     }
 
-    fn job_row(&self, job: &PackJobStatus, panel: &JobsView, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let name = job
-            .destination
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let path = job.destination.to_string_lossy().into_owned();
-        let phase = job.phase.as_str();
-        let resuming = self.resuming_jobs.contains_key(&job.id);
-        let status = if resuming && !job.running {
-            "starting"
-        } else if job.running {
-            "running"
-        } else if job.pause_requested && job.phase == JobPhase::Writing {
-            "paused"
-        } else {
-            "idle"
-        };
-        let noun = if job.total_entries == 1 {
-            "entry"
-        } else {
-            "entries"
-        };
-        let progress = format!(
-            "{}/{} {noun} · {}",
-            job.completed_entries,
-            job.total_entries,
-            bytes(job.durable_bytes)
-        );
-        let (can_pause, can_resume, can_cancel) =
-            job_controls(job, resuming, panel.pending.is_some());
-        let pause_id = job.id.clone();
-        let resume_id = job.id.clone();
-        let cancel_id = job.id.clone();
-        v_flex()
-            .p_3()
-            .gap_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(path),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(job.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{phase} · {status}")),
-                            ),
-                    ),
-            )
-            .child(div().text_size(px(12.)).child(progress))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(format!("job-pause-{}", job.id))
-                            .small()
-                            .label(if job.running && job.pause_requested {
-                                "Pausing…"
-                            } else {
-                                "Pause"
-                            })
-                            .disabled(!can_pause)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.job_action(pause_id.clone(), JobAction::Pause, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("job-resume-{}", job.id))
-                            .small()
-                            .label("Resume")
-                            .disabled(!can_resume)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resume_job(resume_id.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("job-cancel-{}", job.id))
-                            .danger()
-                            .small()
-                            .label("Cancel")
-                            .disabled(!can_cancel)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.job_action(cancel_id.clone(), JobAction::Cancel, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn s3_job_row(
-        &self,
-        job: &UploadJobStatus,
-        panel: &JobsView,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let kind = s3_job_kind(job);
-        let phase = job.phase.as_str();
-        let resuming = self.resuming_jobs.contains_key(&job.id);
-        let status = s3_job_status(job, resuming);
-        let progress = s3_job_progress(job);
-        let aws = s3_aws_hint(job);
-        let (can_pause, can_resume, can_cancel) =
-            s3_job_controls(job, resuming, panel.pending.is_some());
-        let pause_id = job.id.clone();
-        let resume_id = job.id.clone();
-        let cancel_id = job.id.clone();
-        v_flex()
-            .p_3()
-            .gap_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(kind),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("S3 · {aws}")),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(job.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{phase} · {status}")),
-                            ),
-                    ),
-            )
-            .child(div().text_size(px(12.)).child(progress))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(format!("job-pause-{}", job.id))
-                            .small()
-                            .label(if job.running && job.pause_requested {
-                                "Pausing…"
-                            } else {
-                                "Pause"
-                            })
-                            .disabled(!can_pause)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.job_action(pause_id.clone(), JobAction::Pause, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("job-resume-{}", job.id))
-                            .small()
-                            .label("Resume")
-                            .disabled(!can_resume)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resume_job(resume_id.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("job-cancel-{}", job.id))
-                            .danger()
-                            .small()
-                            .label("Cancel")
-                            .disabled(!can_cancel)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.job_action(cancel_id.clone(), JobAction::Cancel, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn jobs_panel(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(panel) = &self.jobs else {
-            return div().into_any_element();
-        };
-        let theme = cx.theme();
-        let mut list = v_flex()
-            .id("jobs-list")
-            .max_h(px(340.))
-            .overflow_y_scroll()
-            .gap_2()
-            .pr_1();
-        for error in [panel.action_error.as_ref(), panel.load_error.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            list = list.child(
+    fn sidebar(&self, rail: bool, cx: &Context<Self>) -> impl IntoElement {
+        let section = |title: &'static str| {
+            if rail {
                 div()
-                    .text_size(px(12.))
-                    .text_color(theme.danger)
-                    .child(error.clone()),
-            );
-        }
-        if panel.jobs.is_empty() && panel.s3_jobs.is_empty() {
-            if panel.load_error.is_none() && panel.action_error.is_none() {
-                list = list.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(if panel.loaded {
-                            "No packing or upload jobs."
-                        } else {
-                            "Loading jobs…"
-                        }),
-                );
+                    .w(px(20.))
+                    .h(px(1.))
+                    .my(px(8.))
+                    .bg(cx.theme().border)
+                    .into_any_element()
+            } else {
+                heading(title, cx)
+                    .px(px(8.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .text_size(px(11.5))
+                    .into_any_element()
             }
-        } else {
-            for job in &panel.jobs {
-                list = list.child(self.job_row(job, panel, cx));
-            }
-            for job in &panel.s3_jobs {
-                list = list.child(self.s3_job_row(job, panel, cx));
-            }
-        }
+        };
         v_flex()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(black().opacity(0.15))
-            .items_center()
-            .justify_center()
+            .id("sidebar")
+            .w(px(if rail { RAIL_WIDTH } else { SIDEBAR_WIDTH }))
+            .flex_shrink_0()
+            .h_full()
+            .px(px(8.))
+            .pb(px(SHEET_MARGIN))
+            .when(rail, |bar| bar.items_center())
             .child(
-                v_flex()
-                    .w(px(620.))
-                    .max_h(px(540.))
-                    .p_5()
-                    .gap_4()
-                    .rounded_lg()
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Jobs"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(theme.muted_foreground)
-                                            .child(
-                                                "Local packing and S3 upload jobs in the shared CLI and desktop job store.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("jobs-refresh")
-                                            .small()
-                                            .label("Refresh")
-                                            .disabled(panel.pending.is_some())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let generation =
-                                                    if let Some(panel) = &mut this.jobs {
-                                                        panel.action_error = None;
-                                                        Some(panel.generation)
-                                                    } else {
-                                                        None
-                                                    };
-                                                if let Some(generation) = generation {
-                                                    cx.notify();
-                                                    this.refresh_jobs(generation, cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("jobs-close")
-                                            .small()
-                                            .label("Close")
-                                            .disabled(panel.pending.is_some())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.close_jobs(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(list)
-                    .when(panel.pending.is_some(), |card| {
-                        card.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child("Updating job…"),
-                        )
-                    }),
+                self.nav("open", IconName::FolderOpen, "Open File…", "⌘O", rail, cx)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.choose(Request::Open, window, cx)),
+                    ),
             )
-            .into_any_element()
+            .child(
+                self.nav(
+                    "new-archive",
+                    IconName::Archive,
+                    "New Archive…",
+                    "⌘N",
+                    rail,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.new_archive(window, cx))),
+            )
+            .child(section("Amazon S3"))
+            .child(
+                self.nav("open-s3", IconName::Cloud, "Open S3…", "⇧⌘O", rail, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_s3_panel(window, cx))),
+            )
+            .child(
+                self.nav(
+                    "upload-archive",
+                    IconName::CloudUpload,
+                    "Upload Archive…",
+                    "⌘U",
+                    rail,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.upload_archive(window, cx))),
+            )
+            .child(
+                self.nav("setup-aws", IconName::KeyRound, "Set Up AWS…", "", rail, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_setup(window, cx))),
+            )
+            .child(section("Activity"))
+            .child(
+                self.nav("jobs", IconName::ListTodo, "Jobs…", "⌘J", rail, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_jobs(window, cx))),
+            )
+            .when(!self.restores.bookmarks.is_empty(), |bar| {
+                bar.child(div().flex_1())
+                    .child(self.restore_summary(rail, cx))
+            })
     }
 
-    fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, rail: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let frame = if rail { RAIL_WIDTH } else { SIDEBAR_WIDTH };
         let inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
-            90.
+            frame.max(84.)
         } else {
-            14.
+            frame
         };
         let bar = TitleBar::new()
-            .h(px(52.))
-            .pl(px(inset))
-            .pr(px(16.))
+            .h(px(TITLE_HEIGHT))
+            .pl(px(inset + 6.))
+            .pr(px(SHEET_MARGIN))
             .bg(theme.title_bar)
-            .border_color(theme.border);
+            .border_b_0();
         let Some(browser) = &self.browser else {
-            return bar.border_b_0();
+            return bar;
         };
-        let pairing = match browser.report.pairing {
-            Pairing::Embedded => "Embedded index",
-            Pairing::Matched => "Matched index",
-            Pairing::Unchecked => "Index only",
+        let (pairing, tone) = match browser.report.pairing {
+            Pairing::Embedded => ("Embedded index", theme.muted_foreground),
+            Pairing::Matched => ("Matched index", theme.muted_foreground),
+            Pairing::Unchecked => ("Index only", theme.warning),
         };
-        let summary = format!("{}  ·  {pairing}", bytes(browser.report.info.archive_size));
         bar.child(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_2()
+                .gap(px(8.))
                 .pr_3()
-                .child(img(MARK.clone()).size(px(30.)).flex_shrink_0())
+                .child(img(MARK.clone()).size(px(20.)).flex_shrink_0())
                 .child(
-                    v_flex()
-                        .flex_1()
+                    div()
                         .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_ellipsis_middle()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .child(browser.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(theme.muted_foreground)
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .child(summary),
-                        ),
-                ),
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .child(browser.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(bytes(browser.report.info.archive_size)),
+                )
+                .child(pill(pairing, tone)),
         )
         .child(
             h_flex()
-                .gap_2()
-                .child(
-                    self.new_archive_button(cx)
-                        .ghost()
-                        .icon(IconName::Archive)
-                        .tooltip("New Archive…"),
-                )
-                .child(
-                    self.open_button(cx)
-                        .ghost()
-                        .icon(IconName::FolderOpen)
-                        .tooltip("Open…"),
-                )
-                .child(
-                    self.s3_button(cx)
-                        .ghost()
-                        .icon(IconName::Cloud)
-                        .tooltip("Open S3 Location…"),
-                )
-                .child(
-                    self.jobs_button(cx)
-                        .ghost()
-                        .icon(IconName::ListTodo)
-                        .tooltip("Jobs…"),
-                )
-                .child(
-                    Button::new("toggle-inspector")
-                        .ghost()
-                        .selected(self.inspector)
-                        .icon(IconName::PanelRight)
-                        .tooltip(if self.inspector {
-                            "Hide Inspector"
-                        } else {
-                            "Show Inspector"
-                        })
-                        .disabled(self.is_locked())
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))),
-                )
-                .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme.border))
+                .flex_shrink_0()
+                .gap(px(6.))
                 .child(
                     div().w(px(212.)).child(
                         Input::new(&self.filter)
                             .id("filter")
                             .aria_label("Search paths")
                             .small()
-                            .h(px(27.))
+                            .h(px(28.))
+                            .text_size(px(13.))
+                            .rounded(px(7.))
                             .cleanable(true)
                             .disabled(self.is_locked())
                             .prefix(
@@ -1496,87 +438,83 @@ impl Desktop {
                                     .text_color(theme.muted_foreground),
                             ),
                     ),
+                )
+                .child(
+                    icon_button(
+                        "toggle-inspector",
+                        IconName::PanelRight,
+                        if self.inspector {
+                            "Hide Inspector"
+                        } else {
+                            "Show Inspector"
+                        },
+                    )
+                    .selected(self.inspector)
+                    .when(self.inspector, |button| button.bg(theme.list_active))
+                    .disabled(self.is_locked())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx))),
                 ),
         )
     }
 
     fn welcome(&self, cx: &Context<Self>) -> impl IntoElement {
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .pb(px(52.))
-            .child(img(MARK.clone()).size(px(106.)))
-            .child(
-                div()
-                    .mt_2()
-                    .text_size(px(25.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("Gagarchive"),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .mb_5()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Drop an archive, index, or folder here."),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        self.open_button(cx)
-                            .primary()
-                            .small()
-                            .rounded(px(7.))
-                            .w(px(120.))
-                            .h(px(28.))
-                            .label("Open File…"),
-                    )
-                    .child(
-                        self.new_archive_button(cx)
-                            .secondary()
-                            .small()
-                            .rounded(px(7.))
-                            .w(px(120.))
-                            .h(px(28.))
-                            .label("New Archive…"),
-                    )
-                    .child(
-                        self.s3_button(cx)
-                            .secondary()
-                            .small()
-                            .rounded(px(7.))
-                            .w(px(120.))
-                            .h(px(28.))
-                            .label("Open S3…"),
-                    )
-                    .child(
-                        Button::new("upload-archive")
-                            .secondary()
-                            .small()
-                            .rounded(px(7.))
-                            .w(px(120.))
-                            .h(px(28.))
-                            .label("Upload to S3…")
-                            .disabled(self.is_locked())
-                            .on_click(cx.listener(|this, _, w, cx| this.upload_archive(w, cx))),
-                    )
-                    .child(
-                        self.jobs_button(cx)
-                            .secondary()
-                            .small()
-                            .rounded(px(7.))
-                            .w(px(120.))
-                            .h(px(28.))
-                            .label("Jobs…"),
-                    ),
-            )
+        let theme = cx.theme();
+        let accent = theme.ring;
+        let locked = self.is_locked();
+        div().flex_1().min_h_0().p(px(14.)).child(
+            v_flex()
+                .id("welcome")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(theme.input)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(accent).bg(accent.opacity(0.08))
+                })
+                .child(img(MARK.clone()).size(px(76.)))
+                .child(
+                    div()
+                        .mt(px(14.))
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Gagarchive"),
+                )
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_color(theme.muted_foreground)
+                        .child("Drop an archive, index, or folder here."),
+                )
+                .child(
+                    h_flex()
+                        .mt(px(18.))
+                        .gap(px(8.))
+                        .child(
+                            button("welcome-open", "Open File…")
+                                .primary()
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose(Request::Open, window, cx)
+                                })),
+                        )
+                        .child(
+                            button("welcome-new", "New Archive…")
+                                .disabled(locked)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_archive(window, cx)),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn entries(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let page = &self.page;
         let theme = cx.theme();
+        let quiet = dim(cx);
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let rows = v_flex()
             .id("rows")
@@ -1587,7 +525,7 @@ impl Desktop {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(8.))
-            .py(px(4.))
+            .py(px(6.))
             .when(page.rows.is_empty(), |list| {
                 let empty = self.browser.as_ref().is_some_and(|b| b.is_empty());
                 list.child(
@@ -1609,52 +547,53 @@ impl Desktop {
             })
             .children(page.rows.iter().enumerate().map(|(index, row)| {
                 let single = self.checked.is_empty();
-                let selected = index == self.selected;
-                let active = selected && focused;
+                let cursor = index == self.selected;
                 let checked = self.checked.contains(&row.id);
-                let is_selected = if single { selected } else { checked };
-                let tint = if single && active {
-                    theme.button_primary_foreground
-                } else if checked {
-                    theme.button_primary
-                } else if active {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                };
-                let checkbox_tint = if single && active {
-                    theme.button_primary_foreground
-                } else if checked {
-                    theme.button_primary
-                } else {
-                    theme.muted_foreground
-                };
+                let is_selected = if single { cursor } else { checked };
                 let size = if row.directory {
                     "—".into()
                 } else {
                     bytes(row.original)
                 };
+                let path = StyledText::new(row.path.clone()).with_highlights([(
+                    parent_range(&row.path),
+                    HighlightStyle {
+                        color: Some(theme.muted_foreground),
+                        ..Default::default()
+                    },
+                )]);
                 h_flex()
                     .id(("entry", row.id))
                     .role(Role::ListBoxOption)
                     .aria_selected(is_selected)
                     .aria_label(row.path.clone())
-                    .h(px(26.))
+                    .relative()
+                    .h(px(28.))
                     .flex_shrink_0()
-                    .px(px(9.))
-                    .gap(px(6.))
-                    .rounded(px(5.))
-                    .when(index % 2 == 1, |r| r.bg(theme.foreground.opacity(0.045)))
-                    .when(checked, |r| r.bg(theme.button_primary.opacity(0.18)))
-                    .when(single && selected && !checked, |r| {
-                        r.bg(theme.foreground.opacity(0.13))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .map(|r| {
+                        if checked {
+                            r.bg(theme.ring.opacity(0.16))
+                        } else if cursor {
+                            r.bg(theme.list_active)
+                        } else {
+                            r.hover(|style| style.bg(theme.list_hover))
+                        }
                     })
-                    .when(single && active, |r| {
-                        r.bg(theme.button_primary)
-                            .text_color(theme.button_primary_foreground)
-                    })
-                    .when(!single && active, |r| {
-                        r.border_1().border_color(theme.button_primary)
+                    // The keyboard cursor, shown while the list has focus.
+                    .when(cursor && focused, |r| {
+                        r.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(6.))
+                                .w(px(2.))
+                                .h(px(16.))
+                                .rounded(px(1.))
+                                .bg(theme.ring),
+                        )
                     })
                     .child(
                         Icon::new(if checked {
@@ -1663,18 +602,28 @@ impl Desktop {
                             IconName::Square
                         })
                         .with_size(px(14.))
-                        .text_color(checkbox_tint),
+                        .text_color(if checked {
+                            theme.ring
+                        } else {
+                            quiet
+                        }),
                     )
-                    .child(self.file_icon(row, 18., tint))
+                    .child(self.file_icon(row, 18., theme.muted_foreground))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_ellipsis_middle()
-                            .child(row.path.clone()),
+                            .child(path),
                     )
-                    .child(div().text_color(tint).text_size(px(12.)).child(size))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground)
+                            .text_size(px(12.))
+                            .child(size),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.click_select(index, event.modifiers(), window, cx);
                     }))
@@ -1684,20 +633,18 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(theme.background)
             .child(
                 h_flex()
-                    .h(px(25.))
+                    .h(px(32.))
                     .flex_shrink_0()
-                    .px(px(17.))
-                    .text_size(px(12.))
+                    .px(px(18.))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().flex_1().child("Path"))
-                    .child(div().h(px(13.)).w(px(1.)).bg(theme.border))
-                    .child(div().w(px(90.)).text_right().child("Size")),
+                    .child(div().child("Size")),
             )
             .child(rows)
             .child(self.footer(cx))
@@ -1713,83 +660,71 @@ impl Desktop {
         } else {
             format!("{} {noun}", page.total)
         };
+        let locked = self.is_locked();
         h_flex()
-            .h(px(30.))
+            .min_h(px(40.))
             .flex_shrink_0()
-            .gap_2()
-            .justify_center()
-            .px_3()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
             .border_t_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
             .text_color(cx.theme().muted_foreground)
             .text_size(px(12.))
             .when(paginated, |bar| {
                 bar.child(
-                    Button::new("previous")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ChevronLeft)
-                        .tooltip("Previous Page")
-                        .disabled(self.is_locked() || page.offset == 0)
+                    icon_button("previous", IconName::ChevronLeft, "Previous Page")
+                        .size(px(26.))
+                        .disabled(locked || page.offset == 0)
                         .on_click(cx.listener(|this, _, w, cx| this.turn_page(false, w, cx))),
                 )
             })
-            .child(label)
-            .when(
-                self.browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.local_archive().is_some()),
-                |bar| {
-                    bar.child(
-                        Button::new("upload-current")
-                            .small()
-                            .label("Upload to S3…")
-                            .disabled(self.is_locked())
-                            .on_click(cx.listener(|this, _, w, cx| this.upload_current(w, cx))),
-                    )
-                },
-            )
-            .when(self.previous_folder.is_some(), |bar| {
+            .child(div().px(px(8.)).child(label))
+            .when(paginated, |bar| {
                 bar.child(
-                    Button::new("back-to-s3")
-                        .small()
-                        .icon(IconName::ChevronLeft)
-                        .label("S3 Folder")
-                        .disabled(self.is_locked())
-                        .on_click(cx.listener(|this, _, w, cx| this.back_to_folder(w, cx))),
+                    icon_button("next", IconName::ChevronRight, "Next Page")
+                        .size(px(26.))
+                        .disabled(locked || end >= page.total)
+                        .on_click(cx.listener(|this, _, w, cx| this.turn_page(true, w, cx))),
                 )
             })
-            .when(self.has_detached_index(), |bar| {
+            .child(div().flex_1())
+            .when(self.previous_folder.is_some(), |bar| {
                 bar.child(
-                    Button::new("index-restore")
-                        .small()
-                        .label("Restore…")
-                        .disabled(self.is_locked())
-                        .on_click(cx.listener(|this, _, w, cx| this.review_restore(w, cx))),
+                    button("back-to-s3", "S3 Folder")
+                        .icon(IconName::ChevronLeft)
+                        .disabled(locked)
+                        .on_click(cx.listener(|this, _, w, cx| this.back_to_folder(w, cx))),
                 )
             })
             .when(!self.restored_ids.is_empty(), |bar| {
                 bar.child(
-                    Button::new("show-all")
-                        .small()
-                        .label("Show All Files")
-                        .disabled(self.is_locked())
+                    button("show-all", "Show All Files")
+                        .disabled(locked)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.restored_ids.clear();
                             this.load_page(0, cx);
                         })),
                 )
             })
-            .when(paginated, |bar| {
+            .when(
+                self.browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.local_archive().is_some()),
+                |bar| {
+                    bar.child(
+                        button("upload-current", "Upload to S3…")
+                            .disabled(locked)
+                            .on_click(cx.listener(|this, _, w, cx| this.upload_current(w, cx))),
+                    )
+                },
+            )
+            .when(self.has_detached_index(), |bar| {
                 bar.child(
-                    Button::new("next")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ChevronRight)
-                        .tooltip("Next Page")
-                        .disabled(self.is_locked() || end >= page.total)
-                        .on_click(cx.listener(|this, _, w, cx| this.turn_page(true, w, cx))),
+                    button("index-restore", "Restore…")
+                        .disabled(locked)
+                        .on_click(cx.listener(|this, _, w, cx| this.review_restore(w, cx))),
                 )
             })
     }
@@ -1802,13 +737,15 @@ impl Desktop {
             .w(px(248.))
             .flex_shrink_0()
             .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar);
-        let property = |label: &'static str, value: String| {
+            .border_color(theme.border);
+        let value = |label: &'static str, value: String| {
             h_flex()
                 .items_start()
-                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .gap(px(10.))
                 .text_size(px(12.))
+                .line_height(px(16.))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1816,6 +753,14 @@ impl Desktop {
                         .child(label),
                 )
                 .child(div().flex_1().min_w_0().text_right().child(value))
+        };
+        let extract = |label: &'static str| {
+            button("extract", label)
+                .primary()
+                .w_full()
+                .h(px(30.))
+                .disabled(self.is_locked())
+                .on_click(cx.listener(|this, _, window, cx| this.extract(window, cx)))
         };
         let checked: Vec<&Row> = self
             .page
@@ -1842,62 +787,33 @@ impl Desktop {
             } else {
                 "Extracts the selected files and folders. Existing files are kept."
             };
+            let mut facts = Vec::new();
+            if files > 0 {
+                let label = if folders > 0 {
+                    "Selected file size"
+                } else {
+                    "Total size"
+                };
+                facts.push(value(label, bytes(total)));
+                facts.push(value("Files", files.to_string()));
+            }
+            if folders > 0 {
+                facts.push(value("Folders", folders.to_string()));
+            }
             return panel.child(
                 v_flex()
-                    .p_4()
-                    .gap_2()
+                    .p(px(14.))
+                    .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .px(px(2.))
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{} items selected", checked.len())),
                     )
-                    .child(
-                        div()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .pt_3()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Information"),
-                    )
-                    .when(files > 0, |panel| {
-                        panel.child(property(
-                            if folders > 0 {
-                                "Selected file size"
-                            } else {
-                                "Total size"
-                            },
-                            bytes(total),
-                        ))
-                    })
-                    .when(files > 0, |panel| {
-                        panel.child(property("Files", files.to_string()))
-                    })
-                    .when(folders > 0, |panel| {
-                        panel.child(property("Folders", folders.to_string()))
-                    })
-                    .child(div().mt_2().border_t_1().border_color(theme.border).pt_4())
-                    .when(!detached, |p| {
-                        p.child(
-                            Button::new("extract")
-                                .primary()
-                                .small()
-                                .rounded(px(7.))
-                                .h(px(27.))
-                                .label("Extract Selected…")
-                                .disabled(self.is_locked())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.extract(window, cx)),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .child(help),
-                    ),
+                    .child(rows(facts, cx))
+                    .when(!detached, |p| p.child(extract("Extract Selected…")))
+                    .child(caption(help, cx).text_center()),
             );
         }
         let row = if checked.len() == 1 {
@@ -1928,25 +844,36 @@ impl Desktop {
         } else {
             "Keeps the original path. Existing files are kept."
         };
+        let mut facts = vec![value("Location", parent.to_owned())];
+        if !row.directory {
+            facts.push(value("Stored size", bytes(row.stored)));
+            facts.push(value(
+                "Compression",
+                if row.compressed { "Zstandard" } else { "None" }.into(),
+            ));
+        }
         panel.child(
             v_flex()
-                .p_4()
-                .gap_2()
+                .p(px(14.))
+                .gap(px(12.))
                 .child(
                     v_flex()
                         .items_center()
                         .text_center()
-                        .py_3()
-                        .child(self.file_icon(row, 84., theme.button_primary))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .child(self.file_icon(row, 72., theme.muted_foreground))
                         .child(
                             div()
-                                .mt_3()
-                                .text_size(px(15.))
+                                .mt(px(10.))
+                                .w_full()
+                                .text_size(px(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(name.to_owned()),
                         )
                         .child(
                             div()
+                                .mt(px(2.))
                                 .text_size(px(12.))
                                 .text_color(theme.muted_foreground)
                                 .child(if row.directory {
@@ -1956,53 +883,927 @@ impl Desktop {
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .pt_3()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Information"),
-                )
-                .child(property("Location", parent.to_owned()))
-                .when(!row.directory, |panel| {
-                    panel
-                        .child(property("Stored size", bytes(row.stored)))
-                        .child(property(
-                            "Compression",
-                            if row.compressed { "Zstandard" } else { "None" }.into(),
-                        ))
-                })
-                .child(div().mt_2().border_t_1().border_color(theme.border).pt_4())
+                .child(rows(facts, cx))
                 .when(!detached, |p| {
-                    p.child(
-                        Button::new("extract")
-                            .primary()
-                            .small()
-                            .rounded(px(7.))
-                            .h(px(27.))
-                            .label(if row.directory {
-                                "Extract Folder…"
-                            } else {
-                                "Extract File…"
-                            })
-                            .disabled(self.is_locked())
-                            .on_click(cx.listener(|this, _, window, cx| this.extract(window, cx))),
-                    )
+                    p.child(extract(if row.directory {
+                        "Extract Folder…"
+                    } else {
+                        "Extract File…"
+                    }))
                 })
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(help),
-                ),
+                .child(caption(help, cx).text_center()),
         )
+    }
+
+    /// The latest message, over the sheet and clear of its footer.
+    fn toast(&self, message: &str, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .id("notice")
+            .role(Role::Status)
+            .occlude()
+            .absolute()
+            .right(px(SHEET_MARGIN + 24.))
+            .bottom(px(SHEET_MARGIN + 56.))
+            .max_w(px(440.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .py(px(10.))
+            .gap(px(12.))
+            .rounded(px(10.))
+            .shadow_lg()
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.popover)
+            .child(
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.info),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .line_height(px(17.))
+                    .child(message.to_owned()),
+            )
+            .child(
+                button("dismiss", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    cx.notify();
+                })),
+            )
+    }
+
+    fn compression_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: Compression,
+        cx: &Context<Self>,
+    ) -> Button {
+        let selected = self
+            .create_options
+            .as_ref()
+            .is_some_and(|options| options.compression == value);
+        segment(id, label, selected, cx)
+            .disabled(self.busy.is_some())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(options) = &mut this.create_options
+                    && options.compression != value
+                {
+                    options.compression = value;
+                    options.s3_estimate = None;
+                    options.error = None;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn storage_class_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: ArchiveClass,
+        cx: &Context<Self>,
+    ) -> Button {
+        let selected = self
+            .create_options
+            .as_ref()
+            .is_some_and(|options| options.s3_storage_class == value);
+        segment(id, label, selected, cx)
+            .disabled(self.busy.is_some())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(options) = &mut this.create_options
+                    && options.s3_storage_class != value
+                {
+                    options.s3_storage_class = value;
+                    options.s3_estimate = None;
+                    options.error = None;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn creation_s3_fields(
+        &self,
+        options: &CreateOptions,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let hint = if options.is_upload() {
+            "Enter a .gga key or keep the filename with s3://my-archive/archives/"
+        } else {
+            "Example: s3://my-archive/archives/photos.2024.gga"
+        };
+        v_flex()
+            .gap(px(12.))
+            .child(
+                field(
+                    "create-s3-uri",
+                    "S3 archive destination",
+                    "S3 archive destination",
+                    &self.create_s3_uri,
+                    busy,
+                )
+                .child(caption(hint, cx).px(px(2.))),
+            )
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_start()
+                    .child(
+                        field(
+                            "create-s3-profile",
+                            "AWS profile",
+                            "AWS profile",
+                            &self.create_s3_profile,
+                            busy,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        field(
+                            "create-s3-region",
+                            "AWS region",
+                            "AWS region",
+                            &self.create_s3_region,
+                            busy,
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(
+                caption(
+                    "Leave profile and region blank to use the AWS environment and SDK configuration.",
+                    cx,
+                )
+                .px(px(2.)),
+            )
+    }
+
+    fn creation_estimate(&self, options: &CreateOptions, cx: &Context<Self>) -> Option<Div> {
+        let estimate = options.s3_estimate.as_ref()?;
+        let bound = if options.is_upload() { "" } else { "≤ " };
+        Some(group(
+            "Transfer estimate",
+            rows(
+                [
+                    property(
+                        "Archive",
+                        format!(
+                            "{} ({}, {})",
+                            estimate.archive(),
+                            archive_class_label(estimate.storage_class),
+                            estimate.storage_class.as_str()
+                        ),
+                        cx,
+                    ),
+                    property("Index", format!("{} (STANDARD)", estimate.index()), cx),
+                    property(
+                        if options.is_upload() {
+                            "Size"
+                        } else {
+                            "Encoded size"
+                        },
+                        format!(
+                            "{bound}{} archive · {bound}{} index",
+                            bytes(estimate.max_archive_bytes),
+                            bytes(estimate.max_index_bytes)
+                        ),
+                        cx,
+                    ),
+                    property("Part size", bytes(estimate.part_bytes), cx),
+                    property("Local scratch", bytes(estimate.scratch_bytes), cx),
+                    property("Stage prefix", estimate.stage_prefix.clone(), cx),
+                ],
+                cx,
+            ),
+            cx,
+        ))
+    }
+
+    fn creation_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
+        let Some(options) = &self.create_options else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let busy = self.busy.is_some();
+        let estimating = matches!(self.busy, Some(Busy::Estimating { .. }));
+        let estimating_cancelled = matches!(
+            &self.busy,
+            Some(Busy::Estimating { token }) if token.check().is_err()
+        );
+        let s3 = options.is_s3();
+        let upload = options.is_upload();
+        let job_store_available = self.jobs_dir.is_some();
+        let source_name = options
+            .source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("selection")
+            .to_owned();
+        let source_path = options.source.to_string_lossy().into_owned();
+        let action_label = if estimating {
+            "Estimating…"
+        } else if s3 {
+            if options.s3_estimate.is_some() {
+                if upload {
+                    "Start Upload"
+                } else {
+                    "Start S3 Creation"
+                }
+            } else {
+                "Review Estimate"
+            }
+        } else {
+            "Choose Destination…"
+        };
+
+        let source = h_flex()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(10.))
+            .child(
+                Icon::new(if upload {
+                    IconName::Archive
+                } else {
+                    IconName::Folder
+                })
+                .with_size(px(18.))
+                .text_color(theme.muted_foreground),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(source_name),
+                    )
+                    .child(caption(source_path, cx).truncate().text_ellipsis_middle()),
+            );
+
+        let destination = |id, label, to_s3: bool| {
+            segment(id, label, s3 == to_s3, cx)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_creation_destination(to_s3, window, cx);
+                }))
+        };
+        let mut settings = Vec::new();
+        if s3 {
+            settings.push(option(
+                "Storage class",
+                "The sibling .ggi index always uses Standard.",
+                segmented(
+                    [
+                        self.storage_class_button(
+                            "storage-deep",
+                            "Deep Archive",
+                            ArchiveClass::DeepArchive,
+                            cx,
+                        ),
+                        self.storage_class_button(
+                            "storage-standard",
+                            "Standard",
+                            ArchiveClass::Standard,
+                            cx,
+                        ),
+                    ],
+                    cx,
+                ),
+                cx,
+            ));
+        }
+        if !upload {
+            settings.push(option(
+                "Compression",
+                match options.compression {
+                    Compression::Auto => "Samples files and compresses only when it saves space.",
+                    Compression::Store => "Stores files without compression.",
+                    Compression::Zstandard => "Always compresses with Zstandard.",
+                },
+                segmented(
+                    [
+                        self.compression_button("compression-auto", "Auto", Compression::Auto, cx),
+                        self.compression_button(
+                            "compression-store",
+                            "Store",
+                            Compression::Store,
+                            cx,
+                        ),
+                        self.compression_button(
+                            "compression-zstd",
+                            "Zstandard",
+                            Compression::Zstandard,
+                            cx,
+                        ),
+                    ],
+                    cx,
+                ),
+                cx,
+            ));
+        }
+        if !s3 {
+            settings.push(option(
+                "External .ggi index",
+                if options.external_index {
+                    "Creates a sibling .ggi index for browsing the archive while offline."
+                } else {
+                    "The archive stores an embedded index only."
+                },
+                Switch::new("external-index")
+                    .accessibility_label("External .ggi index")
+                    .color(theme.ring)
+                    .checked(options.external_index)
+                    .disabled(busy)
+                    .on_change(cx.listener(|this, _, _, cx| {
+                        if let Some(options) = &mut this.create_options {
+                            options.external_index = !options.external_index;
+                            cx.notify();
+                        }
+                    })),
+                cx,
+            ));
+        }
+        settings.push(option(
+            "Resumable",
+            if !job_store_available {
+                "Unavailable. Set GAGA_JOBS_DIR to use resumable jobs."
+            } else if options.resumable {
+                if s3 {
+                    "Keeps the S3 upload resumable from the shared Jobs panel."
+                } else {
+                    "Checkpoints each entry in the shared job store so you can pause and resume from Jobs."
+                }
+            } else if s3 {
+                "Runs a one-shot S3 transfer when started."
+            } else {
+                "Writes the archive in a temporary location and publishes it when finished."
+            },
+            Switch::new("resumable")
+                .accessibility_label("Resumable")
+                .color(theme.ring)
+                .checked(options.resumable && job_store_available)
+                .disabled(busy || !job_store_available)
+                .on_change(cx.listener(|this, _, _, cx| {
+                    if this.jobs_dir.is_some()
+                        && let Some(options) = &mut this.create_options
+                    {
+                        options.resumable = !options.resumable;
+                        options.s3_estimate = None;
+                        options.error = None;
+                        cx.notify();
+                    }
+                })),
+            cx,
+        ));
+
+        let body = v_flex()
+            .gap(px(14.))
+            .child(
+                v_flex()
+                    .gap(px(6.))
+                    .child(rows(
+                        [Some(source), (!upload).then(|| {
+                            option(
+                                "Destination",
+                                if s3 {
+                                    "Uploads directly to S3 with a sibling .ggi index."
+                                } else {
+                                    "Writes an archive file to a local folder."
+                                },
+                                segmented(
+                                    [
+                                        destination("destination-local", "Local file", false),
+                                        destination("destination-s3", "S3 archive", true),
+                                    ],
+                                    cx,
+                                ),
+                                cx,
+                            )
+                        })]
+                        .into_iter()
+                        .flatten(),
+                        cx,
+                    ))
+                    .when(upload, |section| {
+                        section.child(
+                            caption(
+                                "Uploads the entire .gga unchanged and publishes a copy of its embedded index.",
+                                cx,
+                            )
+                            .px(px(2.)),
+                        )
+                    }),
+            )
+            .when(s3, |body| {
+                body.child(self.creation_s3_fields(options, busy, cx))
+            })
+            .children(self.creation_estimate(options, cx))
+            .child(group("Options", rows(settings, cx), cx))
+            .child(
+                caption(
+                    if s3 && options.s3_estimate.is_some() {
+                        "Reserve the local scratch space shown above. The archive and sibling .ggi are uploaded directly to S3."
+                    } else if s3 {
+                        "Reviewing the estimate shows archive, index and local scratch space. No S3 requests are sent."
+                    } else {
+                        "Packing uses temporary space next to the destination. Keep room for a staging copy."
+                    },
+                    cx,
+                )
+                .px(px(2.)),
+            );
+
+        let mut dialog = Dialog::new(
+            "creation-panel",
+            if upload {
+                "Upload Archive to S3"
+            } else {
+                "New Archive"
+            },
+            500.,
+            max_height,
+        )
+        .error(options.error.clone());
+        if s3 {
+            dialog = dialog.header(self.saved_button(cx));
+        }
+        dialog
+            .footer(
+                button(
+                    "create-cancel",
+                    if estimating_cancelled {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    },
+                )
+                .disabled(busy && (!estimating || estimating_cancelled))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if matches!(this.busy, Some(Busy::Estimating { .. })) {
+                        this.pause_or_cancel(cx);
+                    } else {
+                        this.cancel_creation(window, cx);
+                    }
+                })),
+            )
+            .footer(
+                button("create-destination", action_label)
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start_creation(window, cx);
+                    })),
+            )
+            .body(body, cx)
+    }
+
+    fn s3_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
+        let Some(panel) = &self.s3_open else {
+            return div().into_any_element();
+        };
+        if let Some(step) = &panel.setup {
+            return self.setup_panel(step, panel.error.as_deref(), max_height, cx);
+        }
+        if let Some(folder) = &panel.folder {
+            return self.folder_panel(folder, max_height, cx);
+        }
+        let browsing = self
+            .s3_uri
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<gaga_app::s3::S3Uri>()
+            .is_ok_and(|uri| uri.key().is_empty() || uri.key().ends_with('/'));
+        let busy = self.busy.is_some();
+        let body = v_flex()
+            .gap(px(12.))
+            .child(caption(
+                if panel.restore_index {
+                    "Browse a folder or enter the matching .gga to review your selection."
+                } else {
+                    "Browse a bucket or folder, or open a .gga archive or .ggi index."
+                },
+                cx,
+            ))
+            .child(
+                field("s3-uri", "S3 location", "S3 location", &self.s3_uri, busy).child(
+                    caption(
+                        "For folders, use s3://my-archive/archives/ with a trailing slash.",
+                        cx,
+                    )
+                    .px(px(2.)),
+                ),
+            )
+            .child(field(
+                "s3-version",
+                "Version ID",
+                "S3 version ID",
+                &self.s3_version,
+                busy,
+            ))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_start()
+                    .child(
+                        field(
+                            "s3-profile",
+                            "AWS profile",
+                            "AWS profile",
+                            &self.s3_profile,
+                            busy,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        field(
+                            "s3-region",
+                            "AWS region",
+                            "AWS region",
+                            &self.s3_region,
+                            busy,
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(
+                caption(
+                    "Leave profile and region blank to use the AWS environment \
+                     and SDK configuration. Opening never requests restoration.",
+                    cx,
+                )
+                .px(px(2.)),
+            )
+            .when(
+                !panel.restore_index && !self.restores.bookmarks.is_empty(),
+                |body| body.child(self.restore_bookmarks(cx)),
+            );
+        let mut dialog = Dialog::new(
+            "s3-panel",
+            if panel.restore_index {
+                "Restore from Index"
+            } else {
+                "Open S3 Location"
+            },
+            500.,
+            max_height,
+        )
+        .header(self.saved_button(cx))
+        .header(self.save_button(cx))
+        .error(panel.error.clone());
+        if !panel.restore_index {
+            dialog = dialog
+                .footer(
+                    button("s3-setup", "Set Up AWS…")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
+                )
+                .footer(div().flex_1());
+        }
+        dialog = dialog
+            .footer(
+                button("s3-cancel", "Cancel")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_s3_panel(window, cx))),
+            )
+            .footer(
+                button("s3-restore", "Restore…")
+                    .disabled(busy || browsing)
+                    .tooltip("Check archive status and review restore options")
+                    .on_click(cx.listener(|this, _, w, cx| this.review_restore(w, cx))),
+            );
+        if !panel.restore_index || browsing {
+            dialog = dialog.footer(
+                button("s3-open", if browsing { "Browse" } else { "Open" })
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_s3(window, cx))),
+            );
+        }
+        dialog.body(body, cx)
+    }
+
+    fn pack_job(&self, job: &PackJobStatus, panel: &JobsView) -> JobRow {
+        let resuming = self.resuming_jobs.contains_key(&job.id);
+        let noun = if job.total_entries == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        JobRow {
+            id: job.id.clone(),
+            icon: IconName::Archive,
+            name: job
+                .destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            detail: job.destination.to_string_lossy().into_owned(),
+            phase: job.phase.as_str(),
+            status: if resuming && !job.running {
+                "starting"
+            } else if job.running {
+                "running"
+            } else if job.pause_requested && job.phase == JobPhase::Writing {
+                "paused"
+            } else {
+                "idle"
+            },
+            progress: format!(
+                "{}/{} {noun} · {}",
+                job.completed_entries,
+                job.total_entries,
+                bytes(job.durable_bytes)
+            ),
+            done: percent(job.completed_entries as f64, job.total_entries as f64),
+            running: job.running,
+            pausing: job.running && job.pause_requested,
+            controls: job_controls(job, resuming, panel.pending.is_some()),
+        }
+    }
+
+    fn s3_job(&self, job: &UploadJobStatus, panel: &JobsView) -> JobRow {
+        let resuming = self.resuming_jobs.contains_key(&job.id);
+        JobRow {
+            id: job.id.clone(),
+            icon: IconName::CloudUpload,
+            name: sentence(s3_job_kind(job)),
+            detail: format!("S3 · {}", s3_aws_hint(job)),
+            phase: job.phase.as_str(),
+            status: s3_job_status(job, resuming),
+            progress: s3_job_progress(job),
+            done: percent(job.confirmed_bytes as f64, job.archive_bytes as f64),
+            running: job.running,
+            pausing: job.running && job.pause_requested,
+            controls: s3_job_controls(job, resuming, panel.pending.is_some()),
+        }
+    }
+
+    fn job_row(&self, job: JobRow, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (can_pause, can_resume, can_cancel) = job.controls;
+        let tone = match job.status {
+            "running" | "starting" => theme.info,
+            "paused" => theme.warning,
+            _ => theme.muted_foreground,
+        };
+        let (cancel_id, action_id) = (job.id.clone(), job.id.clone());
+        card(cx)
+            .p(px(12.))
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .child(
+                        Icon::new(job.icon)
+                            .with_size(px(18.))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_ellipsis_middle()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(job.name),
+                            )
+                            .child(caption(job.detail, cx).truncate().text_ellipsis_middle()),
+                    )
+                    .child(pill(
+                        format!("{} · {}", sentence(job.phase), job.status),
+                        tone,
+                    )),
+            )
+            .child(
+                Progress::new(format!("job-progress-{}", job.id))
+                    .accessibility_label("Job progress")
+                    .h(px(4.))
+                    .color(tone)
+                    .value(job.done),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .child(job.progress),
+                            )
+                            .child(caption(job.id.clone(), cx).truncate()),
+                    )
+                    .child(
+                        danger_button(format!("job-cancel-{}", job.id), "Cancel", cx)
+                            .disabled(!can_cancel)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.job_action(cancel_id.clone(), JobAction::Cancel, cx);
+                            })),
+                    )
+                    .child(if job.running {
+                        button(
+                            format!("job-pause-{}", job.id),
+                            if job.pausing { "Pausing…" } else { "Pause" },
+                        )
+                        .disabled(!can_pause)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.job_action(action_id.clone(), JobAction::Pause, cx);
+                        }))
+                    } else {
+                        button(format!("job-resume-{}", job.id), "Resume")
+                            .disabled(!can_resume)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_job(action_id.clone(), cx);
+                            }))
+                    }),
+            )
+    }
+
+    fn jobs_panel(&self, max_height: Pixels, cx: &Context<Self>) -> AnyElement {
+        let Some(panel) = &self.jobs else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let empty = panel.jobs.is_empty() && panel.s3_jobs.is_empty();
+        let errors: Vec<_> = [panel.action_error.as_ref(), panel.load_error.as_ref()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let jobs = panel
+            .jobs
+            .iter()
+            .map(|job| self.pack_job(job, panel))
+            .chain(panel.s3_jobs.iter().map(|job| self.s3_job(job, panel)));
+        let body = v_flex()
+            .gap(px(10.))
+            .child(caption(
+                "Local packing and S3 upload jobs in the shared CLI and desktop job store.",
+                cx,
+            ))
+            .when(empty && errors.is_empty(), |body| {
+                body.child(
+                    v_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(28.))
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(IconName::ListTodo).with_size(px(24.)))
+                        .child(if panel.loaded {
+                            "No packing or upload jobs."
+                        } else {
+                            "Loading jobs…"
+                        }),
+                )
+            })
+            .children(jobs.map(|job| self.job_row(job, cx)));
+        let mut dialog = Dialog::new("jobs-panel", "Jobs", 560., max_height);
+        if !errors.is_empty() {
+            dialog = dialog.error(Some(errors.join("\n")));
+        }
+        if panel.pending.is_some() {
+            dialog = dialog
+                .footer(caption("Updating job…", cx).px(px(6.)))
+                .footer(div().flex_1());
+        }
+        dialog
+            .footer(
+                button("jobs-refresh", "Refresh")
+                    .disabled(panel.pending.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let generation = if let Some(panel) = &mut this.jobs {
+                            panel.action_error = None;
+                            Some(panel.generation)
+                        } else {
+                            None
+                        };
+                        if let Some(generation) = generation {
+                            cx.notify();
+                            this.refresh_jobs(generation, cx);
+                        }
+                    })),
+            )
+            .footer(
+                button("jobs-close", "Close")
+                    .primary()
+                    .disabled(panel.pending.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_jobs(window, cx))),
+            )
+            .body(body, cx)
+    }
+
+    fn busy_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let Some(Busy::Running {
+            label,
+            token,
+            progress,
+            show_bytes,
+            job_id,
+            pause_requested,
+        }) = &self.busy
+        else {
+            return None;
+        };
+        // The rendered action owns the token of this operation only.
+        let cancelled = token.check().is_err();
+        let pausing = job_id.is_some();
+        let status = if *pause_requested {
+            "Pausing…"
+        } else if cancelled {
+            if pausing {
+                "Stopping…"
+            } else {
+                "Cancelling…"
+            }
+        } else {
+            *label
+        };
+        let noun = if progress.completed_entries == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        let stats = if let Some(step) = self.s3_open.as_ref().and_then(|p| p.setup.as_ref()) {
+            match step {
+                crate::setup::Wizard::Form(_) => "Checking access only. No changes to AWS.",
+                crate::setup::Wizard::Review(_) => {
+                    "Cancelling cannot undo a request already sent to S3."
+                }
+            }
+            .to_owned()
+        } else if *show_bytes {
+            format!(
+                "{} {noun} · {} read · {} written",
+                progress.completed_entries,
+                bytes(progress.input_bytes),
+                bytes(progress.output_bytes)
+            )
+        } else {
+            format!("{} {noun}", progress.completed_entries)
+        };
+        let theme = cx.theme();
+        Some(scrim(
+            v_flex()
+                .w(px(400.))
+                .p(px(18.))
+                .gap(px(14.))
+                .rounded(px(12.))
+                .shadow_lg()
+                .border_1()
+                .border_color(theme.input)
+                .bg(theme.popover)
+                .child(
+                    h_flex()
+                        .gap(px(16.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(status))
+                                .child(caption(stats, cx)),
+                        )
+                        .child(
+                            button("cancel", if pausing { "Pause" } else { "Cancel" })
+                                .disabled(cancelled || *pause_requested)
+                                .on_click(cx.listener(|this, _, _, cx| this.pause_or_cancel(cx))),
+                        ),
+                )
+                .child(
+                    Progress::new("busy-progress")
+                        .accessibility_label(status)
+                        .h(px(4.))
+                        .loading(true),
+                ),
+            cx,
+        ))
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let rail = viewport.width < px(RAIL_BELOW);
+        let max_height = viewport.height - px(40.);
         let mut root = v_flex()
             .id("desktop")
             .size_full()
@@ -2026,158 +1827,54 @@ impl Render for Desktop {
                 }
             })
             .on_drop(cx.listener(Self::drop_paths));
-        root = self.actions(root, cx).child(self.toolbar(window, cx));
-        if self.browser.is_some() {
-            root = root.child(
-                div()
-                    .flex()
+        let sheet = h_flex()
+            .items_stretch()
+            .flex_1()
+            .min_w_0()
+            .mr(px(SHEET_MARGIN))
+            .mb(px(SHEET_MARGIN))
+            .rounded(px(11.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .map(|sheet| {
+                if self.browser.is_some() {
+                    sheet
+                        .child(self.entries(window, cx))
+                        .when(self.inspector, |sheet| sheet.child(self.inspector(cx)))
+                } else {
+                    sheet.child(self.welcome(cx))
+                }
+            });
+        root = self
+            .actions(root, cx)
+            .child(self.toolbar(rail, window, cx))
+            .child(
+                h_flex()
+                    .items_stretch()
                     .flex_1()
                     .min_h_0()
-                    .child(self.entries(window, cx))
-                    .when(self.inspector, |body| body.child(self.inspector(cx))),
+                    .child(self.sidebar(rail, cx))
+                    .child(sheet),
             );
-        } else {
-            root = root.child(self.welcome(cx));
-        }
-        if !self.restores.bookmarks.is_empty() {
-            root = root.child(self.restore_summary(cx));
-        }
         if let Some(message) = &self.notice {
-            root =
-                root.child(
-                    h_flex()
-                        .id("notice")
-                        .role(Role::Status)
-                        .bg(cx.theme().title_bar)
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .text_color(cx.theme().foreground)
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .child(div().flex_1().child(message.clone()))
-                        .child(Button::new("dismiss").small().label("Dismiss").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            }),
-                        )),
-                );
+            root = root.child(self.toast(message, cx));
         }
         if let Some(dialog) = &self.locations.dialog {
-            return root.child(self.locations_panel(
-                dialog,
-                window.viewport_size().height - px(40.),
-                cx,
-            ));
+            return root.child(self.locations_panel(dialog, max_height, cx));
         }
         if self.create_options.is_some() {
-            let available = window.viewport_size().height - px(48.);
-            let max_height = if available < px(360.) {
-                px(360.)
-            } else {
-                available
-            };
             root = root.child(self.creation_panel(max_height, cx));
         }
         if self.s3_open.is_some() && !matches!(&self.busy, Some(Busy::Running { .. })) {
-            root = root.child(self.s3_panel(window.viewport_size().height - px(40.), cx));
+            root = root.child(self.s3_panel(max_height, cx));
         }
         if self.restores.panel.is_some() {
-            root = root.child(self.restore_panel(window.viewport_size().height - px(40.), cx));
+            root = root.child(self.restore_panel(max_height, cx));
         }
         if self.jobs.is_some() {
-            root = root.child(self.jobs_panel(cx));
+            root = root.child(self.jobs_panel(max_height, cx));
         }
-        if let Some(Busy::Running {
-            label,
-            token,
-            progress,
-            show_bytes,
-            job_id,
-            pause_requested,
-        }) = &self.busy
-        {
-            // The rendered action owns the token of this operation only.
-            let cancelled = token.check().is_err();
-            let pause_requested = *pause_requested;
-            let pausing = job_id.is_some();
-            let progress = *progress;
-            let show_bytes = *show_bytes;
-            let status = if pause_requested {
-                "Pausing…"
-            } else if cancelled {
-                if pausing {
-                    "Stopping…"
-                } else {
-                    "Cancelling…"
-                }
-            } else {
-                *label
-            };
-            let noun = if progress.completed_entries == 1 {
-                "entry"
-            } else {
-                "entries"
-            };
-            let stats = if let Some(step) = self.s3_open.as_ref().and_then(|p| p.setup.as_ref()) {
-                match step {
-                    crate::setup::Wizard::Form(_) => "Checking access only. No changes to AWS.",
-                    crate::setup::Wizard::Review(_) => {
-                        "Cancelling cannot undo a request already sent to S3."
-                    }
-                }
-                .to_owned()
-            } else if show_bytes {
-                format!(
-                    "{} {noun} · {} read · {} written",
-                    progress.completed_entries,
-                    bytes(progress.input_bytes),
-                    bytes(progress.output_bytes)
-                )
-            } else {
-                format!("{} {noun}", progress.completed_entries)
-            };
-            root = root.child(
-                v_flex()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(black().opacity(0.15))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        v_flex()
-                            .p_5()
-                            .gap_4()
-                            .rounded_lg()
-                            .shadow_lg()
-                            .bg(cx.theme().sidebar)
-                            .child(
-                                h_flex()
-                                    .gap_5()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        v_flex().gap_1().child(status).child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(stats),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new("cancel")
-                                            .label(if pausing { "Pause" } else { "Cancel" })
-                                            .disabled(cancelled || pause_requested)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pause_or_cancel(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-        root
+        root.children(self.busy_panel(cx))
     }
 }

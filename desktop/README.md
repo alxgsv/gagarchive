@@ -23,6 +23,9 @@ extract files. The window distinguishes an embedded index, a matched
 pair and a standalone index. Matching checks the archive identity and
 footer. File contents are verified during extraction.
 
+The sidebar holds the main actions. In a narrow window it folds to icons
+with tooltips.
+
 Local browsing needs no catalog, CLI installation or AWS credentials.
 Extraction preserves relative paths and refuses to overwrite existing
 files. After cancellation or failure, previously extracted files remain.
@@ -71,11 +74,12 @@ provider.
 
 ## Upload an existing archive
 
-To upload an existing local archive, choose **Upload to S3…** on the
-welcome screen or below an open archive. **⌘U** or **File > Upload Archive
-to S3…** opens the file picker. The entire `.gga` is uploaded unchanged,
-even when the listing is filtered. The app publishes the embedded index as
-a separate Standard `.ggi` and ignores any local sidecar.
+To upload an existing local archive, choose **Upload Archive…** in the
+sidebar, press **⌘U**, or use **File > Upload Archive to S3…** to open the
+file picker. For the archive that is already open, choose **Upload to S3…**
+below the list. The entire `.gga` is uploaded unchanged, even when the
+listing is filtered. The app publishes the embedded index as a separate
+Standard `.ggi` and ignores any local sidecar.
 
 Enter a full destination such as `s3://bucket/backup/photos.gga`, or keep
 the filename by entering `s3://bucket` or `s3://bucket/backup/`. Choose
@@ -87,8 +91,8 @@ for Deep Archive.
 
 ## Set up AWS
 
-Choose **File → Set Up AWS…** or **Open S3… → Set Up AWS…**. Use an
-[existing AWS sign-in or workload role](../docs/aws-setup.md). The wizard
+Choose **Set Up AWS…** in the sidebar, the **File** menu or **Open S3…**.
+Use an [existing AWS sign-in or workload role](../docs/aws-setup.md). The wizard
 uses the native SDK and never asks for keys. It does not edit AWS profiles,
 IAM policies or lifecycle rules.
 
@@ -177,11 +181,11 @@ Use **Refresh Status** to check progress. The app saves a private bookmark
 under `~/.local/state/gaga/restores` before submitting a request and checks
 S3 on launch. Bookmarks hold the URI, version, object identity, profile and
 region references, and index identity and row numbers for a selection.
-After reopening, choose **View Restores… → Check → Open Archive**. The app
-checks the embedded index against your original selection. Extract the
-selected files normally or choose **Show All Files**. **Forget** removes
-the local bookmark. S3 manages the restore and temporary copy independently
-of the **Jobs** panel.
+After reopening, choose **View Restores…** in the sidebar, then **Check →
+Open Archive**. The app checks the embedded index against your original
+selection. Extract the selected files normally or choose **Show All Files**.
+**Forget** removes the local bookmark. S3 manages the restore and temporary
+copy independently of the **Jobs** panel.
 
 ## Jobs
 
