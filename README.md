@@ -30,6 +30,8 @@ Gagarchive splits the two:
 | `photos.gga` | Deep Archive | The files and an embedded index |
 | `photos.ggi` | S3 Standard or your disk | A copy of the index with paths, sizes and file locations |
 
+![The archive holds a header, the files and an index with the path, size, offset and hash of each file. The external index is a byte-for-byte copy of that index.](docs/format.svg)
+
 Once an archive is restored, you can read one file from it over S3 or HTTP
 without downloading the rest. Each file is stored as-is or compressed on its
 own with Zstandard. If you lose the `.ggi`, the `.gga` is still

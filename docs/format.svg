@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="848" height="256" viewBox="-14 -6 848 256" role="img">
+  <title>photos.ggi is a byte-for-byte copy of the index at the end of photos.gga</title>
+  <style>
+    text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #000 }
+    .back { fill: #fff }
+    .file { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace }
+    .name { font-size: 18px; font-weight: 600 }
+    .part { font-weight: 600 }
+    .mid text { text-anchor: middle }
+    .note { font-size: 12px; fill: #59636e }
+    .line { fill: none; stroke: #000; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
+    .dots { stroke-width: 1.2; stroke-dasharray: 1 5 }
+    .tint { fill: #000; fill-opacity: .06 }
+    @media (prefers-color-scheme: dark) {
+      .back { fill: #0d1117 }
+      text, .tint { fill: #fff }
+      .tint { fill-opacity: .1 }
+      .note { fill: #9198a1 }
+      .line { stroke: #fff }
+    }
+  </style>
+  <rect class="back" x="-14" y="-6" width="848" height="256" rx="8"/>
+
+  <!-- Archive -->
+  <text class="file name" x="2" y="24">photos.gga</text>
+  <text x="2" y="46">Deep Archive: 9–48 h to restore</text>
+  <path class="tint" d="M456 66H812a6 6 0 0 1 6 6v40a6 6 0 0 1-6 6H456Z"/>
+  <rect class="line" x="2" y="66" width="816" height="52" rx="6"/>
+  <path class="line" d="M78 66v52M192 66v52M278 66v52M372 66v52M456 66v52"/>
+  <g class="mid">
+    <text class="part" x="40" y="89">Header</text>
+    <text class="note" x="40" y="106">archive ID</text>
+    <text class="file" x="135" y="96">birthday.jpg</text>
+    <text class="file" x="235" y="96">cake.jpg</text>
+    <text class="file" x="325" y="96">notes.txt</text>
+    <text x="414" y="94">…</text>
+    <text class="note" x="267" y="140">Files, each stored as-is or compressed on its own</text>
+  </g>
+  <g id="index" class="mid">
+    <path class="line" d="M626 66v52M720 66v52"/>
+    <text class="part" x="541" y="89">Pages</text>
+    <text class="note" x="541" y="106">path, size, offset, hash</text>
+    <text class="part" x="673" y="89">Root</text>
+    <text class="note" x="673" y="106">finds a page</text>
+    <text class="part" x="769" y="89">Footer</text>
+    <text class="note" x="769" y="106">finds the root</text>
+  </g>
+
+  <!-- The external index is a copy -->
+  <path class="line dots" d="M456 125v54M818 125v54"/>
+  <g class="mid">
+    <text class="note" x="637" y="156">byte-for-byte copy of the index</text>
+  </g>
+
+  <!-- External index -->
+  <text class="file name" x="2" y="208">photos.ggi</text>
+  <text x="2" y="230">Online: S3 Standard or your disk</text>
+  <rect class="tint" x="456" y="186" width="362" height="52" rx="6"/>
+  <rect class="line" x="456" y="186" width="362" height="52" rx="6"/>
+  <use href="#index" y="120"/>
+</svg>
