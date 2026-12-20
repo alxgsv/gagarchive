@@ -51,6 +51,7 @@ fn keys_are_literal_and_buckets_are_validated() {
         "s3://user@bucket/key",
         "http://bucket/key",
         "s3://127.0.0.1",
+        "s3://photos/invalid\0.gga",
         "s3://a..b/file",
     ] {
         assert!(text.parse::<S3Uri>().is_err());
@@ -773,5 +774,49 @@ fn checked_restore_and_reads_only_send_an_explicit_null_version() -> Result<()> 
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn folder_pages_preserve_literal_names_and_reject_invalid_responses() -> Result<()> {
+    let origin = fixture::Server::start();
+    let client = client(&origin);
+    let token = CancellationToken::default();
+    let root = "s3://photos".parse()?;
+    let first = client.list_folder_page(&root, None, &token)?;
+    assert_eq!(first.folders, ["albums/", "denied/"]);
+    assert_eq!(first.objects[0].storage_class, "DEEP_ARCHIVE");
+    assert_eq!(first.objects[1].key, "notes.txt");
+    assert_eq!(first.next.as_deref(), Some("next"));
+    let second = client.list_folder_page(&root, first.next.as_deref(), &token)?;
+    assert_eq!(second.objects[0].key, "online.gga");
+    assert!(second.next.is_none());
+    let nested = client.list_folder_page(&"s3://photos/albums/".parse()?, None, &token)?;
+    assert_eq!(nested.objects.len(), 1);
+    assert_eq!(nested.objects[0].key, "albums/Фото %2F.ggi");
+    for uri in ["s3://photos/broken/", "s3://photos/invalid/"] {
+        assert!(
+            client
+                .list_folder_page(&uri.parse()?, None, &token)
+                .is_err()
+        );
+    }
+    assert!(
+        client
+            .list_folder_page(&"s3://photos/object.gga".parse()?, None, &token)
+            .is_err()
+    );
+    assert!(
+        matches!(client.list_folder_page(&root, Some(""), &token), Err(e) if e.kind() == ErrorKind::Unsupported)
+    );
+    token.cancel();
+    assert!(
+        matches!(client.list_folder_page(&root, None, &token), Err(e) if e.kind() == ErrorKind::Cancelled)
+    );
+    let trace = origin.trace();
+    assert_eq!(trace.len(), 5);
+    assert!(trace.iter().all(|r| r.method == "GET"
+        && r.path.contains("delimiter=%2F")
+        && r.path.contains("max-keys=100")));
     Ok(())
 }

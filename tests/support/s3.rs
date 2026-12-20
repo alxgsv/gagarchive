@@ -299,6 +299,33 @@ fn respond(
         }
         return reply(200,"Content-Type: text/xml\r\n",br#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/Backup/host</Arn><Account>123456789012</Account><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"#);
     }
+    if request.path.contains("list-type=2") && request.path.contains("delimiter=") {
+        let xml = if request.path.contains("prefix=denied") {
+            return reply(403, "", b"<Error><Code>AccessDenied</Code></Error>");
+        } else if request.path.contains("prefix=invalid") {
+            "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>other/</Prefix></CommonPrefixes>"
+        } else if request.path.contains("prefix=broken") {
+            "<IsTruncated>true</IsTruncated>"
+        } else if request.path.contains("prefix=albums") {
+            "<IsTruncated>false</IsTruncated>
+             <Contents><Key>albums/</Key><Size>0</Size></Contents>
+             <Contents><Key>albums/Фото %2F.ggi</Key><Size>301</Size></Contents>"
+        } else if request.path.contains("continuation-token=next") {
+            "<IsTruncated>false</IsTruncated>
+             <Contents><Key>online.gga</Key><Size>301</Size></Contents>"
+        } else {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>
+             <CommonPrefixes><Prefix>albums/</Prefix></CommonPrefixes>
+             <CommonPrefixes><Prefix>denied/</Prefix></CommonPrefixes>
+             <Contents><Key>cold.gga</Key><Size>301</Size><StorageClass>DEEP_ARCHIVE</StorageClass></Contents>
+             <Contents><Key>notes.txt</Key><Size>80</Size></Contents>"
+        };
+        return reply(
+            200,
+            "Content-Type: application/xml\r\n",
+            format!("<ListBucketResult>{xml}</ListBucketResult>").as_bytes(),
+        );
+    }
     if request.path.contains("list-type=2") {
         let (key, more) = if request.path.contains("continuation-token=next") {
             ("photos/nested/two.ggi", "<IsTruncated>false</IsTruncated>")

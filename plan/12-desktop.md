@@ -46,6 +46,13 @@ return later to browse or recover a file without using the terminal.
   indexes. Detached S3 indexes remain browsing-only, and extraction uses
   checked Application API pairing that rechecks identity before writing.
   Opening S3 locations never requests restoration.
+- [x] [Browse S3 folders](../desktop/src/s3_browser.rs) one page at a time
+  using a bucket or prefix. Show archive and index sizes and storage classes,
+  open a listed object and review a restore without requesting retrieval.
+- [x] Store [named locations](../desktop/src/locations.rs), prefixes, region
+  and profile references and optional object versions separately from
+  [cross-archive search](10-catalog.md). Resolve locations in the open,
+  restore and transfer forms and pin the reviewed destination in the job.
 - [x] List S3 `UploadJobs` from the shared job store alongside local
   `PackJobs` in the Jobs panel. Show kind (`upload` or `s3-pack`), phase,
   running, idle or paused state, confirmed bytes and exact or estimated
@@ -81,10 +88,6 @@ deferred until after the first release.
 
 ## Remaining work
 
-- [ ] If the UI adds saved S3 locations, store names, paths or prefixes,
-  regions and profile references separately from
-  [cross-archive search](10-catalog.md). Resolve each location before
-  starting a job and pin its destination.
 - [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
   pause, resume, cancel, setup, and restore methods used by headless callers.
   Keep retries, safe extraction, and SQLite access in the libraries.

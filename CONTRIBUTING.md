@@ -120,8 +120,11 @@ mount the production view in a test window, simulate path picker responses
 and input method composition, and exercise keyboard navigation, creation,
 jobs, cancellation, extraction and the S3 location panel. S3 panel tests
 cover validation, optional profile and region parsing, a cold archive error,
-and browsing an archive and detached index through the loopback fixture. S3
-job tests use the loopback upload fixture from
+and browsing an archive and detached index through the loopback fixture.
+The S3 folder tests check page navigation, cancellation, literal Unicode
+keys and HEAD-only restore review. Saved location tests use a private test
+directory and check persistence across windows, stale writes, removal and
+invalidation of transfer estimates. S3 job tests use the loopback upload fixture from
 [`tests/support/upload.rs`](tests/support/upload.rs) to list `upload` and
 `s3-pack` jobs together with local packing jobs, check confirmed and
 estimated byte display, pause, resume and cancel through `UploadJobs`, and

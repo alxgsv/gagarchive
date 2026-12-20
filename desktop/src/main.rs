@@ -1,9 +1,11 @@
 mod browser;
 mod errors;
+mod locations;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod restore;
+mod s3_browser;
 #[cfg(test)]
 mod test_support;
 mod view;
@@ -119,6 +121,9 @@ impl S3Estimate {
 }
 
 struct S3Open {
+    folder: Option<Arc<s3_browser::Folder>>,
+    cursor: Option<usize>,
+    scroll: ScrollHandle,
     restore_index: bool,
     error: Option<String>,
 }
@@ -531,6 +536,8 @@ struct Desktop {
     restored_ids: Vec<usize>,
     index_aws: Option<AwsOptions>,
     s3_version: Entity<InputState>,
+    locations: locations::Locations,
+    previous_folder: Option<Arc<s3_browser::Folder>>,
     s3_open: Option<S3Open>,
     s3_uri: Entity<InputState>,
     s3_profile: Entity<InputState>,
@@ -588,8 +595,12 @@ impl Desktop {
         }
         let s3_version =
             cx.new(|cx| InputState::new(window, cx).placeholder("Object version ID (optional)"));
-        let s3_uri =
-            cx.new(|cx| InputState::new(window, cx).placeholder("s3://bucket/archive.gga or .ggi"));
+        let s3_uri = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("s3://bucket/folder/ or an archive or index URI")
+        });
+        cx.subscribe(&s3_uri, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let s3_profile =
             cx.new(|cx| InputState::new(window, cx).placeholder("AWS profile (optional)"));
         let s3_region =
@@ -614,6 +625,8 @@ impl Desktop {
             restored_ids: Vec::new(),
             index_aws: None,
             s3_version,
+            locations: locations::Locations::new(window, cx),
+            previous_folder: None,
             s3_open: None,
             s3_uri,
             s3_profile,
@@ -659,6 +672,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         window.set_window_title(&browser.name);
+        self.previous_folder = self.s3_open.take().and_then(|panel| panel.folder);
         self.index_aws = aws.filter(|_| browser.report.pairing == Pairing::Unchecked);
         self.browser = Some(browser);
         self.restored_ids = ids;
@@ -917,6 +931,9 @@ impl Desktop {
             return;
         }
         self.s3_open = Some(S3Open {
+            folder: None,
+            cursor: None,
+            scroll: ScrollHandle::default(),
             error: None,
             restore_index: false,
         });
@@ -951,25 +968,21 @@ impl Desktop {
         if self.busy.is_some() || self.s3_open.is_none() {
             return;
         }
-        if self
-            .s3_open
-            .as_ref()
-            .is_some_and(|panel| panel.restore_index)
-        {
-            self.review_restore(window, cx);
-            return;
-        }
-        let location = S3Location::parse(
-            self.s3_uri.read(cx).value().as_ref(),
-            self.s3_profile.read(cx).value().as_ref(),
-            self.s3_region.read(cx).value().as_ref(),
-        );
-        match location {
-            Ok(location) => {
+        match self.current_address(cx) {
+            Ok(address) if address.folder() => self.list_folder(address, Vec::new(), window, cx),
+            Ok(_)
+                if self
+                    .s3_open
+                    .as_ref()
+                    .is_some_and(|panel| panel.restore_index) =>
+            {
+                self.review_restore(window, cx);
+            }
+            Ok(address) => {
                 if let Some(panel) = &mut self.s3_open {
                     panel.error = None;
                 }
-                self.run_s3(location, window, cx);
+                self.run_s3(address.location(), window, cx);
             }
             Err(message) => {
                 if let Some(panel) = &mut self.s3_open {
@@ -2294,7 +2307,6 @@ impl Desktop {
                 this.busy = None;
                 match result {
                     Ok(Outcome::Opened(browser)) => {
-                        this.s3_open = None;
                         this.show_browser(browser, index_aws, Vec::new(), window, cx);
                     }
                     Ok(Outcome::Extracted { count, folders }) => {
@@ -2478,9 +2490,11 @@ impl Desktop {
                             if let Some(panel) = &mut this.s3_open {
                                 panel.error = Some(message);
                             }
-                            this.s3_uri.update(cx, |input, cx| {
-                                input.focus(window, cx);
-                            });
+                            if this.s3_open.as_ref().is_some_and(|panel| panel.folder.is_some()) {
+                                this.focus.focus(window, cx);
+                            } else {
+                                this.s3_uri.update(cx, |input, cx| input.focus(window, cx));
+                            }
                         } else {
                             this.notice = Some(message);
                         }
@@ -2497,6 +2511,44 @@ impl Desktop {
         if self.busy.is_some() {
             if key.key == "escape" {
                 self.pause_or_cancel(cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(dialog) = &self.locations.dialog {
+            if key.modifiers.modified() || self.locations.name.read(cx).is_composing() {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" => self.close_locations(window, cx),
+                "enter" if dialog.saving.is_some() => self.change_location(None, window, cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(folder) = self
+            .s3_open
+            .as_ref()
+            .and_then(|panel| panel.folder.as_ref())
+        {
+            if key.modifiers.modified() {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" => self.edit_folder(window, cx),
+                "up" | "down" => self.move_folder_cursor(key.key == "down", cx),
+                "enter" => self.activate_folder_row(window, cx),
+                "pageup" => self.browse_page(-1, window, cx),
+                "pagedown" => self.browse_page(1, window, cx),
+                "backspace" => {
+                    if let Some(parent) = folder.parent() {
+                        self.list_folder(parent, Vec::new(), window, cx);
+                    }
+                }
+                _ => return,
             }
             window.prevent_default();
             cx.stop_propagation();

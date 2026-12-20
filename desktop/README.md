@@ -85,6 +85,41 @@ classes and **Resumable** option apply. Existing objects are never
 overwritten. After upload, the app opens the Standard archive or the index
 for Deep Archive.
 
+## Browse S3 and save locations
+
+Choose **Open S3…** (⇧⌘O), enter a bucket such as `s3://my-archive` or a
+prefix such as `s3://my-archive/photos/`, and choose **Browse**. Include the
+trailing slash on a folder. Set the AWS profile and region if needed. The
+browser lists one level at a time and requires `s3:ListBucket` for the prefix.
+You can still open an explicit object URI without listing its parent.
+
+Each S3 page contains up to 100 results before filtering. Only folders,
+`.gga` archives and `.ggi` indexes appear. If a page is empty, **Next**
+may still be available. Use **Up** or Backspace for the parent, **Page Up**
+and **Page Down** for pages, and the arrow keys and **Enter** to open a row.
+**Esc** returns to the address form or cancels an active request.
+
+Open a `.ggi` to inspect the index without reading its archive. **Restore…**
+on a `.gga` checks availability and lets you review a request. Listing a
+folder never requests a restore. After opening a file, **S3 Folder** takes
+you back to the previous page. Choose **Refresh** to list that page again.
+
+Choose **Save…** on the address form, in a folder or beside an object. Give
+the location a name. Reusing a name for a different address requires
+confirmation. **Saved Locations… → Use** fills in the current form without
+contacting AWS. **Forget** removes only the saved shortcut after confirmation.
+
+Saved locations live in `~/.config/gaga/locations.json`. They contain a
+name, URI, optional profile and region references, and an optional object
+version. Credentials stay with the AWS provider. Locations are independent
+of restore bookmarks, job records and any archive catalog.
+
+In **New Archive… → S3 archive** or **Upload to S3…**, choose **Saved
+Locations…** to reuse a folder or an unversioned `.gga` destination.
+A folder supplies a suggested filename for creation and keeps the original
+filename for upload. Review the resolved destination before starting.
+Editing or forgetting a location leaves existing jobs unchanged.
+
 ## Open an S3 location
 
 Use **⇧⌘O**, **Open S3…** or **File > Open S3 Location…** to open an

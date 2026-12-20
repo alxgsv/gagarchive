@@ -3478,3 +3478,312 @@ fn upload_open_archive_rejects_a_different_listing_before_review(cx: &mut TestAp
     });
     assert!(server.state.lock().unwrap().events.is_empty());
 }
+
+fn click_s3(ui: &Fixture, cx: &mut TestAppContext, id: &'static str) {
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click(id, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn s3_browser_navigates_pages_and_opens_a_literal_index(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new_sized(cx, 680., 480.);
+    let mut seen = None;
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            seen = Some(install_s3_client_recording(
+                view,
+                crate::test_support::client(&origin),
+            ));
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos", cx);
+        let view = ui.view.read(cx);
+        let profile = view.s3_profile.clone();
+        let region = view.s3_region.clone();
+        profile.update(cx, |input, cx| input.set_value("backup", w, cx));
+        region.update(cx, |input, cx| input.set_value("eu-west-1", w, cx));
+    });
+    click_s3(&ui, cx, "s3-open");
+    ui.update(cx, |_, cx| {
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        let folder = panel.folder.as_ref().unwrap();
+        assert_eq!(folder.address.uri, "s3://photos/");
+        assert_eq!(folder.page.folders, ["albums/", "denied/"]);
+        assert_eq!(folder.page.objects.len(), 1);
+        assert_eq!(folder.page.objects[0].storage_class, "DEEP_ARCHIVE");
+    });
+    click_s3(&ui, cx, "s3-next");
+    ui.update(cx, |_, cx| {
+        let folder = ui
+            .view
+            .read(cx)
+            .s3_open
+            .as_ref()
+            .unwrap()
+            .folder
+            .as_ref()
+            .unwrap();
+        assert_eq!(folder.page.objects[0].key, "online.gga");
+        assert_eq!(folder.history.len(), 1);
+    });
+    click_s3(&ui, cx, "s3-previous");
+    click_s3(&ui, cx, "s3-folder-1");
+    ui.update(cx, |_, cx| {
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        assert!(panel.error.as_ref().unwrap().contains("access denied"));
+        assert_eq!(panel.folder.as_ref().unwrap().address.uri, "s3://photos/");
+    });
+    click_s3(&ui, cx, "s3-folder-0");
+    click_s3(&ui, cx, "s3-up");
+    click_s3(&ui, cx, "s3-folder-0");
+    click_s3(&ui, cx, "s3-refresh");
+    let trace = origin.trace();
+    assert_eq!(trace.len(), 8);
+    assert!(
+        trace
+            .iter()
+            .all(|r| r.method == "GET" && r.path.contains("list-type=2"))
+    );
+    click_s3(&ui, cx, "s3-object-0");
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let browser = view.browser.as_ref().unwrap();
+        assert_eq!(browser.name, "s3://photos/albums/Фото %2F.ggi");
+        assert_eq!(browser.report.pairing, Pairing::Unchecked);
+        assert_eq!(
+            view.index_aws.as_ref().unwrap().profile.as_deref(),
+            Some("backup")
+        );
+    });
+    let requests = origin.trace().len();
+    click_s3(&ui, cx, "back-to-s3");
+    assert_eq!(origin.trace().len(), requests);
+    ui.update(cx, |w, cx| w.press("backspace", cx));
+    ui.update(cx, |w, cx| w.press("pagedown", cx));
+    ui.update(cx, |w, cx| {
+        w.press("down", cx);
+        w.press("enter", cx);
+    });
+    ui.update(cx, |_, cx| {
+        assert_eq!(
+            ui.view.read(cx).browser.as_ref().unwrap().name,
+            "s3://photos/online.gga"
+        );
+    });
+    assert!(
+        seen.unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|aws| aws.profile.as_deref() == Some("backup")
+                && aws.region.as_deref() == Some("eu-west-1"))
+    );
+    assert!(
+        !origin
+            .trace()
+            .iter()
+            .any(|r| r.method == "POST" || r.path.contains("cold.gga"))
+    );
+}
+
+#[gpui_kit::test]
+fn s3_browser_restore_is_an_explicit_head_only_review(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin))
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/", cx);
+        w.press("enter", cx);
+    });
+    click_s3(&ui, cx, "s3-review-0");
+    ui.update(cx, |_, cx| {
+        let panel = ui.view.read(cx).restores.panel.as_ref().unwrap();
+        assert_eq!(panel.target.uri, "s3://photos/cold.gga");
+        assert!(panel.status.is_some());
+    });
+    let trace = origin.trace();
+    assert_eq!(trace.len(), 2);
+    assert_eq!(trace[1].method, "HEAD");
+}
+
+#[gpui_kit::test]
+fn saved_locations_survive_relaunch_and_update_the_upload_estimate(cx: &mut TestAppContext) {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("config/locations.json");
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            view.locations.file = Some(file.clone());
+            install_s3_client(view, crate::test_support::client(&origin));
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/albums/", cx);
+        let profile = ui.view.read(cx).s3_profile.clone();
+        let region = ui.view.read(cx).s3_region.clone();
+        profile.update(cx, |input, cx| input.set_value("backup", w, cx));
+        region.update(cx, |input, cx| input.set_value("eu-west-1", w, cx));
+    });
+    click_s3(&ui, cx, "s3-save");
+    ui.update(cx, |w, cx| w.input("Family", cx));
+    click_s3(&ui, cx, "location-save");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let contents = fs::read_to_string(&file).unwrap();
+    assert!(contents.contains("Family") && !contents.contains("fixtureOnly"));
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            view.locations.file = Some(file.clone());
+            install_s3_client(view, crate::test_support::client(&origin));
+        });
+        w.press("cmd-shift-o", cx);
+    });
+    click_s3(&ui, cx, "s3-saved");
+    click_s3(&ui, cx, "use-location-0");
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        assert_eq!(view.s3_uri.read(cx).value().as_ref(), "s3://photos/albums/");
+        assert_eq!(view.s3_region.read(cx).value().as_ref(), "eu-west-1");
+        w.press("escape", cx);
+    });
+    pick_upload(&ui, cx, &vector("single.gga"));
+    ui.update(cx, |w, cx| w.input("s3://other/", cx));
+    advance_s3_panel(&ui, cx);
+    click_s3(&ui, cx, "s3-saved");
+    click_s3(&ui, cx, "use-location-0");
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.create_options.as_ref().unwrap().s3_estimate.is_none());
+        assert_eq!(view.create_s3_profile.read(cx).value().as_ref(), "backup");
+    });
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |w, cx| {
+        let estimate = ui
+            .view
+            .read(cx)
+            .create_options
+            .as_ref()
+            .unwrap()
+            .s3_estimate
+            .as_ref()
+            .unwrap();
+        assert_eq!(estimate.archive(), "s3://photos/albums/single.gga");
+        assert_eq!(estimate.target.aws.region.as_deref(), Some("eu-west-1"));
+        w.press("escape", cx);
+    });
+    ui.update(cx, |w, cx| w.press("cmd-shift-o", cx));
+    click_s3(&ui, cx, "s3-saved");
+    click_s3(&ui, cx, "forget-location-0");
+    assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    click_s3(&ui, cx, "forget-location-0");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+    assert!(origin.trace().is_empty());
+}
+
+#[gpui_kit::test]
+fn s3_browser_rejects_versions_for_folders_and_can_cancel_listing(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin))
+        });
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/", cx);
+        let field = ui.view.read(cx).s3_version.clone();
+        field.update(cx, |input, cx| input.set_value("v1", w, cx));
+        w.press("enter", cx);
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        assert!(panel.error.as_ref().unwrap().contains("version ID"));
+        field.update(cx, |input, cx| input.set_value("", w, cx));
+        w.press("enter", cx);
+        assert!(ui.view.read(cx).busy.is_some());
+        w.press("escape", cx);
+    });
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        let panel = view.s3_open.as_ref().unwrap();
+        assert!(panel.folder.is_none());
+        assert!(panel.error.as_ref().unwrap().contains("cancelled"));
+        assert!(view.busy.is_none());
+    });
+    assert!(origin.trace().is_empty());
+}
+
+#[gpui_kit::test]
+fn editing_a_saved_name_invalidates_overwrite_confirmation(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("locations.json");
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view
+            .update(cx, |view, _| view.locations.file = Some(file.clone()));
+        w.press("cmd-shift-o", cx);
+        w.input("s3://photos/", cx);
+    });
+    click_s3(&ui, cx, "s3-save");
+    ui.update(cx, |w, cx| w.input("Family", cx));
+    click_s3(&ui, cx, "location-save");
+    let original = fs::read(&file).unwrap();
+    ui.update(cx, |w, cx| w.input("2026/", cx));
+    click_s3(&ui, cx, "s3-save");
+    click_s3(&ui, cx, "location-save");
+    ui.update(cx, |w, cx| {
+        assert!(
+            ui.view
+                .read(cx)
+                .locations
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .is_some()
+        );
+        w.input("Family", cx);
+    });
+    click_s3(&ui, cx, "location-save");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(
+            ui.view
+                .read(cx)
+                .locations
+                .dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
+        assert_eq!(w.find_all_by_label("Replace").len(), 1);
+        w.input("2", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.find_all_by_label("Replace").is_empty());
+        assert!(
+            ui.view
+                .read(cx)
+                .locations
+                .dialog
+                .as_ref()
+                .unwrap()
+                .confirm
+                .is_none()
+        );
+        w.press("backspace", cx);
+    });
+    click_s3(&ui, cx, "location-save");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}

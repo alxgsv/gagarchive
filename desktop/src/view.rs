@@ -1,3 +1,4 @@
+mod locations;
 mod restore;
 use super::{
     Busy, Compression, CreateOptions, Desktop, JobAction, JobsView, Pairing, Request, Row,
@@ -327,10 +328,9 @@ impl Desktop {
                 v_flex()
                     .gap_1()
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("S3 archive destination"),
+                        h_flex().justify_between()
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child("S3 archive destination"))
+                            .child(self.saved_button(cx)),
                     )
                     .child(
                         Input::new(&self.create_s3_uri)
@@ -817,6 +817,16 @@ impl Desktop {
         let Some(panel) = &self.s3_open else {
             return div().into_any_element();
         };
+        if let Some(folder) = &panel.folder {
+            return self.folder_panel(folder, max_height, cx);
+        }
+        let browsing = self
+            .s3_uri
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<gaga_app::s3::S3Uri>()
+            .is_ok_and(|uri| uri.key().is_empty() || uri.key().ends_with('/'));
         let theme = cx.theme();
         let busy = self.busy.is_some();
         v_flex()
@@ -843,10 +853,11 @@ impl Desktop {
                         v_flex()
                             .gap_1()
                             .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if panel.restore_index { "Restore from Index" } else { "Open S3 Location" }),
+                                h_flex().gap_2()
+                                    .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD)
+                                        .child(if panel.restore_index { "Restore from Index" } else { "Open S3 Location" }))
+                                    .child(self.saved_button(cx))
+                                    .child(self.save_button(cx)),
                             )
                             .child(
                                 div()
@@ -854,9 +865,9 @@ impl Desktop {
                                     .text_color(theme.muted_foreground)
                                     .child(
                                         if panel.restore_index {
-                                            "Enter the S3 location of the matching .gga archive to review your selection."
+                                            "Browse a folder or enter the matching .gga to review your selection."
                                         } else {
-                                            "Open a .gga archive or .ggi index. Choose Restore… to check a .gga without downloading it."
+                                            "Browse a bucket or folder, or open a .gga archive or .ggi index."
                                         },
                                     ),
                             ),
@@ -882,7 +893,7 @@ impl Desktop {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child("Example: s3://my-archive/archives/photos.2024.gga"),
+                                    .child("For folders, use s3://my-archive/archives/ with a trailing slash."),
                             ),
                     )
                     .child(
@@ -982,18 +993,18 @@ impl Desktop {
                                 Button::new("s3-restore")
                                     .small()
                                     .label("Restore…")
-                                    .disabled(busy)
+                                    .disabled(busy || browsing)
                                     .tooltip("Check archive status and review restore options")
                                     .on_click(
                                         cx.listener(|this, _, w, cx| this.review_restore(w, cx)),
                                     ),
                             )
-                            .when(!panel.restore_index, |row| row.child(
+                            .when(!panel.restore_index || browsing, |row| row.child(
                                 Button::new("s3-open")
                                     .primary()
                                     .small()
                                     .rounded(px(7.))
-                                    .label("Open")
+                                    .label(if browsing { "Browse" } else { "Open" })
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_s3(window, cx);
@@ -1731,6 +1742,16 @@ impl Desktop {
                     )
                 },
             )
+            .when(self.previous_folder.is_some(), |bar| {
+                bar.child(
+                    Button::new("back-to-s3")
+                        .small()
+                        .icon(IconName::ChevronLeft)
+                        .label("S3 Folder")
+                        .disabled(self.is_locked())
+                        .on_click(cx.listener(|this, _, w, cx| this.back_to_folder(w, cx))),
+                )
+            })
             .when(self.has_detached_index(), |bar| {
                 bar.child(
                     Button::new("index-restore")
@@ -2034,6 +2055,13 @@ impl Render for Desktop {
                             }),
                         )),
                 );
+        }
+        if let Some(dialog) = &self.locations.dialog {
+            return root.child(self.locations_panel(
+                dialog,
+                window.viewport_size().height - px(40.),
+                cx,
+            ));
         }
         if self.create_options.is_some() {
             let available = window.viewport_size().height - px(48.);

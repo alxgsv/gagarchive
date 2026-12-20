@@ -84,6 +84,10 @@ pub struct S3Uri {
     key: String,
 }
 
+fn valid_key(key: &str) -> bool {
+    key.len() <= 1024 && !key.contains('\0')
+}
+
 impl FromStr for S3Uri {
     type Err = Error;
     fn from_str(uri: &str) -> Result<Self> {
@@ -103,8 +107,7 @@ impl FromStr for S3Uri {
             || bucket.ends_with(['.', '-'])
             || bucket.contains("..")
             || bucket.parse::<std::net::Ipv4Addr>().is_ok()
-            || key.len() > 1024
-            || key.contains('\0')
+            || !valid_key(key)
         {
             return Err(invalid());
         }
@@ -165,6 +168,29 @@ pub struct Object {
     pub key: String,
     pub size: u64,
     pub storage_class: String,
+}
+
+/// A single level of a bucket, bounded to one ListObjectsV2 response.
+/// Folder names and object keys include the requested prefix.
+pub struct FolderPage {
+    pub folders: Vec<String>,
+    pub objects: Vec<Object>,
+    pub next: Option<String>,
+}
+
+fn listed_object(object: &aws_sdk_s3::types::Object, prefix: &S3Uri) -> Result<Object> {
+    let key = object
+        .key()
+        .filter(|key| key.starts_with(prefix.key()) && valid_key(key))
+        .ok_or_else(|| unavailable("invalid S3 listing key"))?;
+    Ok(Object {
+        key: key.to_owned(),
+        size: size(object.size())?,
+        storage_class: object
+            .storage_class()
+            .map_or("STANDARD", |s| s.as_str())
+            .to_owned(),
+    })
 }
 
 fn size(value: Option<i64>) -> Result<u64> {
@@ -232,6 +258,82 @@ impl S3Client {
         })
     }
 
+    /// Read one level without recursively enumerating nested prefixes.
+    /// Pass the previous page's opaque token only with the same prefix.
+    pub fn list_folder_page(
+        &self,
+        prefix: &S3Uri,
+        continuation: Option<&str>,
+        token: &CancellationToken,
+    ) -> Result<FolderPage> {
+        token.check()?;
+        if continuation == Some("") {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "empty S3 continuation token",
+            ));
+        }
+        if !prefix.key.is_empty() && !prefix.key.ends_with('/') {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "expected a bucket or prefix ending in /",
+            ));
+        }
+        let page = run(async {
+            self.s3
+                .get()?
+                .list_objects_v2()
+                .bucket(&prefix.bucket)
+                .prefix(&prefix.key)
+                .delimiter("/")
+                .max_keys(100)
+                .set_continuation_token(continuation.map(str::to_owned))
+                .send()
+                .await
+                .map_err(sdk_error)
+        })?;
+        token.check()?;
+        let mut folders = Vec::new();
+        for entry in page.common_prefixes() {
+            let key = entry
+                .prefix()
+                .ok_or_else(|| unavailable("missing S3 folder name"))?;
+            if !valid_key(key)
+                || key
+                    .strip_prefix(prefix.key())
+                    .and_then(|s| s.strip_suffix('/'))
+                    .is_none_or(|s| s.contains('/'))
+            {
+                return Err(unavailable("invalid S3 folder name"));
+            }
+            folders.push(key.to_owned());
+        }
+        let mut objects = Vec::new();
+        for entry in page.contents() {
+            let object = listed_object(entry, prefix)?;
+            if object.key[prefix.key.len()..].contains('/') {
+                return Err(unavailable("invalid S3 folder contents"));
+            }
+            if object.key != prefix.key {
+                objects.push(object);
+            }
+        }
+        let next = match page.is_truncated() {
+            Some(false) => None,
+            Some(true) => Some(
+                page.next_continuation_token
+                    .filter(|s| !s.is_empty() && Some(s.as_str()) != continuation)
+                    .ok_or_else(|| unavailable("missing or repeated S3 continuation token"))?,
+            ),
+            None => return Err(unavailable("missing S3 pagination status")),
+        };
+        Ok(FolderPage {
+            folders,
+            objects,
+            next,
+        })
+    }
+
     /// Recursively enumerate a prefix, one S3 page at a time. No delimiter
     /// is sent. Stop immediately on cancellation or a callback error.
     pub fn list_objects(
@@ -257,18 +359,7 @@ impl S3Client {
             })?;
             for object in page.contents() {
                 token.check()?;
-                let key = object
-                    .key()
-                    .filter(|key| key.starts_with(&prefix.key))
-                    .ok_or_else(|| unavailable("invalid S3 listing key"))?;
-                visit(Object {
-                    key: key.to_owned(),
-                    size: size(object.size())?,
-                    storage_class: object
-                        .storage_class()
-                        .map_or("STANDARD", |s| s.as_str())
-                        .to_owned(),
-                })?;
+                visit(listed_object(object, prefix)?)?;
             }
             token.check()?;
             match page.is_truncated() {
