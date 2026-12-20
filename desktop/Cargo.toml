@@ -6,6 +6,11 @@ rust-version = "1.100"
 license = "0BSD"
 publish = false
 
+# Without an app bundle, macOS names the application menu after the executable.
+[[bin]]
+name = "Gagarchive"
+path = "src/main.rs"
+
 # Keep the native windowing stack out of headless builds.
 [workspace]
 resolver = "3"
