@@ -98,6 +98,11 @@ deferred until after the first release.
   it, separate from transient action errors.
 - [ ] Preview available file contents and support the shared glob selection
   for patterns. Keep clicked paths literal.
+- [ ] Open `.gga` and `.ggi` files by double-clicking them in Finder or
+  through **Open With**. Declare both types in the app bundle's Info.plist
+  and handle the system's open requests at launch and while running, through
+  the same checks as the file picker. Keep an active operation running and
+  its state intact when another file arrives.
 
 ## Acceptance
 
@@ -106,3 +111,5 @@ the CLI, pause it, and resume it in the app. Verify simultaneous
 writers cannot take the same job. Quit during a simulated restore, relaunch,
 and recover a selected file. Test offline browsing of Unicode names and
 keyboard-only operation. Previewing a cold file never requests restoration.
+Double-click a `.gga` and a `.ggi` in Finder with the packaged app closed,
+then again with it open, including a Unicode name.
