@@ -23,6 +23,11 @@ pub struct State {
     pub check_closed: Option<std::path::PathBuf>,
     pub bad_checksum: bool,
     pub part_barrier: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub hold_part: Option<(
+        usize,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     pub lose_part: Option<usize>,
     pub accepted: Vec<(String, usize)>,
     pub signing_keys: Vec<String>,
@@ -144,7 +149,11 @@ impl State {
         self.signing_keys.push(signer.into());
         self.events.push(format!("{method} {key}"));
         let mut send = |status: u16, headers: &str, xml: &str, size: usize| {
-            write!(stream,"HTTP/1.1 {status} Response\r\nContent-Length: {size}\r\nConnection: close\r\n{headers}\r\n{xml}").unwrap();
+            // An interrupted client may be gone.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Response\r\nContent-Length: {size}\r\nConnection: close\r\n{headers}\r\n{xml}"
+            );
         };
         if self.missing_bucket && query.contains("uploadId=") && matches!(method, "DELETE" | "GET")
         {
@@ -295,6 +304,11 @@ impl State {
                     ready.send(()).unwrap();
                     let _ = release.recv_timeout(Duration::from_secs(20));
                     return;
+                }
+                if let Some((_, ready, release)) = self.hold_part.take_if(|hold| hold.0 == n) {
+                    // Nobody waits if it was released in advance.
+                    let _ = ready.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(20));
                 }
                 if self.lose_part == Some(n) {
                     self.lose_part = None;

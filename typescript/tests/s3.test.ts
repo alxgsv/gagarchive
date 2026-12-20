@@ -192,13 +192,19 @@ test("an interrupted upload resumes while the event loop stays responsive", asyn
   const onProgress = async () => {
     if (polling) return;
     polling = true;
-    if ((await job.status()).confirmedBytes > 0n) controller.abort("interrupted");
+    if ((await job.status()).confirmedBytes > 0n) {
+      await server.send("wait");
+      return controller.abort("interrupted");
+    }
     polling = false;
   };
+  // Interrupt it while S3 holds part 2, not at a moment that depends on speed.
+  await server.send("hold", 2);
   const resumed = job.resume(aws, { signal: controller.signal, onProgress });
   await assert.rejects(resumed, (error: ga.GagaError) => {
     return error instanceof ga.CancelledError && error.cause === "interrupted";
   });
+  await server.send("release");
   const status = await job.status();
   assert.ok(!status.running && status.phase !== "completed");
   assert.deepEqual((await inspect(server)).objects, []);
@@ -219,8 +225,11 @@ test("pause an upload of a local archive", async (t) => {
   await app.pack(tree, archive);
   const jobs = await s3.UploadJobs.open(join(directory, "jobs"));
   const job = await jobs.createUpload(aws, archive, TARGET, { partBytes: PART });
-  let pausing: Promise<void> | undefined;
-  const resumed = job.resume(aws, { onProgress: () => void (pausing ??= job.pause()) });
+  // A pause takes effect after the part in flight.
+  await server.send("hold", 2);
+  let pausing: Promise<string> | undefined;
+  const pause = () => (pausing ??= job.pause().then(() => server.send("release")));
+  const resumed = job.resume(aws, { onProgress: () => void pause() });
   await assert.rejects(resumed, ga.CancelledError);
   await pausing;
   const { running, phase } = await job.status();

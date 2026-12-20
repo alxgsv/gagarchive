@@ -160,9 +160,17 @@ class S3Test < GagarchiveTest
     server = start("serve-upload")
     source = big
     job = jobs.create_pack(client, source, TARGET, part_bytes: PART)
+    # Interrupt it while S3 holds part 2, not at a moment that depends on speed.
+    server.call("hold", 2)
     assert_raises(Interrupt) do
-      job.resume(client) { |_| raise Interrupt if job.status.confirmed_bytes.positive? }
+      job.resume(client) do |_|
+        next unless job.status.confirmed_bytes.positive?
+
+        server.call("wait")
+        raise Interrupt
+      end
     end
+    server.call("release")
     status = job.status
     refute status.running
     assert_operator status.confirmed_bytes, :>, 0
@@ -177,7 +185,16 @@ class S3Test < GagarchiveTest
     source = big
     App.pack(source, path("photos.gga"))
     job = jobs.create_upload(client, path("photos.gga"), TARGET, part_bytes: PART)
-    assert_raises(Gagarchive::CancelledError) { job.resume(client) { |_| job.pause } }
+    # A pause takes effect after the part in flight.
+    server.call("hold", 2)
+    assert_raises(Gagarchive::CancelledError) do
+      job.resume(client) do |_|
+        next if job.status.pause_requested
+
+        job.pause
+        server.call("release")
+      end
+    end
     refute job.status.running
     refute_equal :completed, job.status.phase
     assert_empty server.state["objects"]

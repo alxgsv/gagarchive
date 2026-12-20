@@ -124,6 +124,14 @@ fn serve_upload() -> Result<()> {
                 barrier = Some((blocked, release));
                 Ok("ok".into())
             }
+            // Hold the response to one part until it is released.
+            ["hold", part] => {
+                let (notify, blocked) = channel();
+                let (release, wait) = channel();
+                state.hold_part = Some((part.parse()?, notify, wait));
+                barrier = Some((blocked, release));
+                Ok("ok".into())
+            }
             ["expire", part] => {
                 state.expire_part = Some(part.parse()?);
                 Ok("ok".into())

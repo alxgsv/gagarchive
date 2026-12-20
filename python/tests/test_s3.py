@@ -194,11 +194,15 @@ def test_interrupted_upload_resumes_by_id(big: Path, tmp_path: Path, upload_serv
     token = app.CancellationToken()
 
     def progress(value: app.Progress) -> None:
-        if job.status().confirmed_bytes:
+        if job.status().confirmed_bytes and not token.cancelled:
+            upload_server("wait")
             token.cancel()
 
+    # Interrupt it while S3 holds part 2, not at a moment that depends on speed.
+    upload_server("hold", 2)
     with pytest.raises(ga.CancelledError):
         job.resume(client(), progress=progress, cancel=token)
+    upload_server("release")
     confirmed = job.status().confirmed_bytes
     assert confirmed and not job.status().running
     second = spawn(RESUME, root, job.id, env={})
@@ -214,8 +218,16 @@ def test_paused_upload(big: Path, tmp_path: Path, upload_server: Server) -> None
     archive = tmp_path / "photos.gga"
     app.pack(big, archive)
     job = jobs.create_upload(client(), archive, TARGET, part_bytes=PART)
+
+    def progress(value: app.Progress) -> None:
+        if not job.status().pause_requested:
+            job.pause()
+            upload_server("release")
+
+    # A pause takes effect after the part in flight.
+    upload_server("hold", 2)
     with pytest.raises(ga.CancelledError):
-        job.resume(client(), progress=lambda _: job.pause())
+        job.resume(client(), progress=progress)
     assert not job.status().running and job.status().phase != "completed"
     assert json.loads(upload_server("state"))["objects"] == []
     job.resume(client())

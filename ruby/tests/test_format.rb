@@ -682,7 +682,9 @@ class FormatTest < GagarchiveTest
     writer.close
     assert_equal "writer is closed", raised(IOError) { writer.finish }.message
     assert_raises(IOError) { writer.add_file("a", "") }
-    Gagarchive::Writer.open(target).add_file("a", "abc")
+    # An old value on the stack could keep the writer. The stack of a thread
+    # that has ended is gone.
+    Thread.new { Gagarchive::Writer.open(target).add_file("a", "abc") && nil }.join
     5.times { GC.start }
     assert_empty files
 
