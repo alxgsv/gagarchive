@@ -1,5 +1,10 @@
 # Desktop preview
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/desktop-dark.png">
+  <img src="../docs/desktop-light.png" alt="The desktop app with photos.2024.gga open. Four files are checked in the list, and the inspector shows their total size and an Extract Selected button." width="1112">
+</picture>
+
 The [desktop app](../desktop) is a native Rust client built with
 [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit). It calls the Application
