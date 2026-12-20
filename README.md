@@ -38,8 +38,9 @@ indexes, Kopia and other tools.
 
 ## Quick start
 
-There are no prebuilt packages yet. Building takes Rust 1.94.1+ and a C toolchain
-on macOS or Linux.
+See the [0.1.0 release guide](docs/release.md) for package verification,
+installation, compatibility and recovery tests. To build from this checkout,
+use Rust 1.94.1+ and a C toolchain on macOS or Linux.
 
 ```sh
 git clone https://github.com/alxgsv/gagarchive

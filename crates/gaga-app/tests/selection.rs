@@ -19,6 +19,31 @@ fn names(selection: &Selection, index: &ArchiveOptions) -> Result<Vec<String>> {
 }
 
 #[test]
+fn unicode_spelling_and_case_never_overwrite_an_existing_file() -> Result<()> {
+    let archive = vector("unicode.gga");
+    for (original, selected) in [("A", "a"), ("cafe\u{301}", "café")] {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join(original);
+        let target = root.path().join(selected);
+        fs::write(&existing, b"keep").unwrap();
+        let aliases = target.try_exists().unwrap();
+        let result = Selection::literal([selected])?.extract(
+            &archive,
+            root.path(),
+            &mut OperationContext::new(&mut |_| {}),
+        );
+        if aliases {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        } else {
+            result?;
+            assert!(fs::read(target).unwrap().is_empty());
+        }
+        assert_eq!(fs::read(existing).unwrap(), b"keep");
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_trees_and_globs_are_a_single_ordered_union() -> Result<()> {
     let index = vector("directories.ggi");
     assert_eq!(

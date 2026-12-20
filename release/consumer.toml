@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "release-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "consumer"
+path = "consumer.rs"
+
+[[bin]]
+name = "loopback"
+path = "loopback.rs"
+required-features = ["cloud"]
+
+[dependencies]
+gaga-core = { path = "../crates/gaga-core" }
+gaga-app = { path = "../crates/gaga-app", optional = true }
+base64 = { version = "0.23", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[features]
+local = ["dep:gaga-app"]
+cloud = ["local", "gaga-app/http", "gaga-app/s3", "dep:base64", "dep:sha2"]

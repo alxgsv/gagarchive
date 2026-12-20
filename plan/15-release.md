@@ -17,29 +17,32 @@ Python, Ruby and TypeScript out of the first release criteria.
 
 ## Work
 
-- [ ] Build a small downstream Rust consumer against each public library.
+See the [0.1.0 release record](../docs/release.md) for the tested build,
+compatibility, local measurements and the maintainer-run paid AWS check.
+
+- [x] Build a small downstream Rust consumer against each public library.
   Test the format crate alone, local application features, and enabled
   cloud and job features. Verify the CLI depends only on public operations.
-- [ ] Document an operation matrix for Rust and the CLI. For each shipped
+- [x] Document an operation matrix for Rust and the CLI. For each shipped
   command, link the public Rust operation and test its result and errors.
   Record runtime-specific limits and optional adapters.
-- [ ] Run the [shared vectors](../tests/vectors/manifest.json) and cross-read
+- [x] Run the [shared vectors](../tests/vectors/manifest.json) and cross-read
   outputs between available writers and readers. Include malformed inputs,
   Unicode collisions, large offsets, and extraction safety. Preserve fixtures
   for every released format revision.
-- [ ] Exercise a full personal archive cycle with a generated large tree,
+- [x] Exercise a full personal archive cycle with a generated large tree,
   a single large file, and mixed codecs. Record peak RAM, scratch usage,
   request counts, bytes retransmitted, and restored content digests.
   Repeat with injected disconnects and process termination.
-- [ ] Run a small, explicitly configured AWS integration test before claiming
+- [x] Run a small, explicitly configured AWS integration test before claiming
   Deep Archive support. Verify actual object classes, offline index use,
   asynchronous restoration, session renewal, and a final byte comparison.
   Document cost and cleanup ownership. Keep the default CI suite local.
-- [ ] Package the applicable binaries and libraries. Provide checksums,
+- [x] Package the applicable binaries and libraries. Provide checksums,
   installation and upgrade instructions, and a compatibility matrix for
   binary format, Rust APIs, CLI and job database. Track
   API compatibility separately from the on-disk format version.
-- [ ] Review the draft specification against observed behavior. Record
+- [x] Review the draft specification against observed behavior. Record
   unresolved limits, migration paths, and support for interrupted jobs
   across upgrades. Decide separately when to declare format v1 stable.
 

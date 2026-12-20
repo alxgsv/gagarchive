@@ -21,6 +21,83 @@ cargo run --frozen -p gaga-core --example read
 cargo run --frozen -p gaga-core --example write
 ```
 
+## Prepare the CLI and Rust release
+
+Start from a clean Git checkout of the candidate. Run the checks above,
+then use Python 3.12+ on each native build host.
+
+```sh
+rustfmt --edition 2024 --check --config skip_children=true release/*.rs
+python3 -B -m unittest -b release.test_package
+python3 release/package.py
+```
+
+On Linux this builds the release. On macOS the command above runs the same
+checks locally and writes a `-preview.tar.gz` into `target/preview/<version>/<host>/`.
+Keep previews private. Only the explicit signing command below submits code to Apple.
+
+The [packager](release/package.py) takes the version from Cargo. It reads
+the current contents of tracked Rust, test, documentation and plan files,
+adds the release harness, then builds from the extracted source archive.
+It collects license files from the locked Cargo dependencies, including
+build and test dependencies. The upstream workspace notices for
+[simd](https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE)
+and [objc2](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md)
+are kept in `release/licenses/` because those crates omit them. Review the
+notices when upgrading dependencies.
+
+The extracted CLI and a standalone Rust consumer must pass the
+[recovery checks](docs/release.md#local-qualification-record) before the
+tarballs and SHA256SUMS are copied into `target/dist/<version>/<host>/`.
+Set TMPDIR for the disposable test trees. Allow 1 GiB in addition to Cargo
+build space. Compare source checksums across hosts. Keep the host manifests
+separate. Preserve the released specification, vectors and matching reader
+when changing the format.
+
+Manual dispatch of the Rust and format vectors workflow runs the packager
+on the Linux x64 runner and uploads a CI artifact. Publication and the
+[paid AWS check](docs/release.md#live-aws-check) are separate steps.
+
+### Sign and notarize a macOS release
+
+Use a trusted Mac with Xcode, a valid Developer ID Application identity
+and its private key. Check the selected developer tools and identities
+with `xcrun --find notarytool` and `security find-identity -v -p codesigning`.
+Signing needs access to Apple's timestamp server. The release command
+uploads the signed CLI to Apple. Keep signing keys on the Mac.
+
+If needed, create a Keychain profile once using the interactive prompts.
+Use an app-specific password when prompted for Apple Account credentials.
+Keep secrets out of shell arguments, the checkout and CI logs.
+
+```sh
+xcrun notarytool store-credentials gagarchive
+```
+
+Run the release command from the repository root. Substitute an existing
+profile name if appropriate. With multiple Developer ID Application
+identities, append `--sign-identity SHA1` using the exact fingerprint from
+the identity listing.
+
+```sh
+python3 release/package.py --notary-profile gagarchive
+```
+
+The packager signs a copy of the stripped CLI with Hardened Runtime, a
+secure timestamp and the identifier `io.github.alxgsv.gagarchive.gaga`.
+It verifies the signature, qualifies the extracted package, then sends
+only that CLI in a temporary ZIP. It prints the submission ID and log
+issues. The package must receive `Accepted` and pass the online ticket
+check before the tarballs and checksums reach `target/dist/`. There is no
+unsigned fallback. On failure, any older files in that directory belong
+to a previous run. Publish only the output of a successful run.
+
+To inspect a submission, use
+`xcrun notarytool log SUBMISSION_ID --keychain-profile gagarchive`.
+See Apple's [code signing](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/)
+and [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+guides.
+
 ## Library boundaries
 
 Follow the [implementation plan](plan/01-workspace.md). Add public library
