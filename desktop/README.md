@@ -8,12 +8,24 @@
 The [desktop app](../desktop) is a native Rust client built with
 [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit). It calls the Application
-API directly. On macOS with Xcode and Rust 1.100 or newer, run it from
-the repository root.
+API directly.
+
+## Install
+
+For a Mac with Apple Silicon, download the signed and notarized
+[disk image](https://github.com/alxgsv/gagarchive/releases/download/v0.1.0/gaga-desktop-0.1.0-aarch64-apple-darwin.dmg)
+from the [0.1.0 release](https://github.com/alxgsv/gagarchive/releases/tag/v0.1.0).
+Open it and drag Gagarchive to Applications. Open archives from inside
+the app, because double-clicking them in Finder is not supported yet.
+
+To build from source instead, use macOS with Xcode and Rust 1.100 or newer.
+Run the app from the repository root.
 
 ```sh
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
+
+## Limits
 
 This preview keeps one listing in memory, up to 100,000 entries and
 16 MiB of UTF-8 path names. Use the [CLI](../docs/cli.md) for larger listings,

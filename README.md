@@ -41,7 +41,9 @@ indexes, Kopia and other tools.
 ## Quick start
 
 See the [0.1.0 release guide](docs/release.md) for package verification,
-installation, compatibility and recovery tests. To build from this checkout,
+installation, compatibility and recovery tests. The
+[desktop app](desktop/README.md#install) is a separate download for Macs with
+Apple Silicon. To build from this checkout,
 use Rust 1.94.1+ and a C toolchain on macOS or Linux.
 
 ```sh
