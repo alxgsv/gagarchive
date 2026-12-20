@@ -151,6 +151,10 @@ impl Target {
         Ok(Arc::new(browser))
     }
 
+    fn same_object(&self, other: &Self) -> bool {
+        self.uri == other.uri && self.pin.is_some() && self.pin == other.pin
+    }
+
     fn bookmark(&mut self, dir: Option<&Path>, object: &ObjectMetadata) -> bool {
         if self.file.is_some() {
             return true;
@@ -161,6 +165,8 @@ impl Target {
         dir.is_some_and(|dir| self.save(dir).is_ok())
     }
 
+    /// S3 keeps one temporary copy per object, so the latest request replaces
+    /// earlier bookmarks for it.
     fn save(&mut self, dir: &Path) -> io::Result<()> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -173,10 +179,42 @@ impl Target {
         serde_json::to_writer(&mut temp, self)?;
         temp.as_file().sync_all()?;
         let path = temp.path().with_extension("json");
+        let earlier = saved(dir);
         temp.persist_noclobber(&path)?;
         self.file = Some(path);
+        // Only now is it safe to drop the old record of this restore.
+        for old in earlier.iter().filter(|old| old.same_object(self)) {
+            if let Some(file) = &old.file {
+                let _ = fs::remove_file(file);
+            }
+        }
         Ok(())
     }
+}
+
+fn saved(dir: &Path) -> Vec<Target> {
+    let mut targets = Vec::new();
+    if let Ok(files) = fs::read_dir(dir) {
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && file.file_type().is_ok_and(|kind| kind.is_file())
+                && file.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
+                && let Ok(data) = fs::read(&path)
+                && let Ok(mut target) = serde_json::from_slice::<Target>(&data)
+                && let Some(pin) = &mut target.pin
+                && target.uri.ends_with(".gga")
+            {
+                // Earlier bookmarks stored the observed version in the form field.
+                if pin.version_id.is_none() {
+                    pin.version_id = target.version.take();
+                }
+                target.file = Some(path);
+                targets.push(target);
+            }
+        }
+    }
+    targets
 }
 
 pub(super) struct Bookmark {
@@ -212,6 +250,9 @@ impl Restores {
             entry.state = state;
             entry.checking = false;
         } else {
+            // `Target::save` replaced the files of these entries.
+            self.bookmarks
+                .retain(|entry| !entry.target.same_object(target));
             self.bookmarks.push(Bookmark {
                 target: target.clone(),
                 state,
@@ -281,32 +322,7 @@ impl Desktop {
         };
         let factory = self.s3_factory();
         cx.spawn(async move |view, cx| {
-            let targets = cx
-                .background_spawn(async move {
-                    let mut targets = Vec::new();
-                    if let Ok(files) = fs::read_dir(dir) {
-                        for file in files.flatten() {
-                            let path = file.path();
-                            if path.extension().is_some_and(|ext| ext == "json")
-                                && file.file_type().is_ok_and(|kind| kind.is_file())
-                                && file.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024)
-                                && let Ok(data) = fs::read(&path)
-                                && let Ok(mut target) = serde_json::from_slice::<Target>(&data)
-                                && let Some(pin) = &mut target.pin
-                                && target.uri.ends_with(".gga")
-                            {
-                                // Earlier bookmarks stored the observed version in the form field.
-                                if pin.version_id.is_none() {
-                                    pin.version_id = target.version.take();
-                                }
-                                target.file = Some(path);
-                                targets.push(target);
-                            }
-                        }
-                    }
-                    targets
-                })
-                .await;
+            let targets = cx.background_spawn(async move { saved(&dir) }).await;
             if view
                 .update(cx, |this, cx| {
                     this.restores.start_checks(&targets);
@@ -685,7 +701,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, Pin, RestoreState, Restores, Target};
+    use super::{PathBuf, Pin, RestoreState, Restores, Selection, Target, saved};
 
     fn target(name: &str) -> Target {
         Target {
@@ -711,6 +727,40 @@ mod tests {
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(bookmark.file.as_deref().unwrap()), 0o600);
+    }
+
+    #[test]
+    fn saving_replaces_only_bookmarks_for_the_same_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, etag: &str, ids: &[usize]| {
+            let mut target = target(name);
+            target.file = None;
+            target.pin = Some(Pin {
+                version_id: None,
+                size: 301,
+                etag: Some(etag.into()),
+            });
+            target.selection = Some(Selection {
+                archive_id: [0; 16],
+                digest: [0; 32],
+                size: 301,
+                ids: ids.to_vec(),
+                bytes: 1,
+            });
+            target.save(dir.path()).unwrap();
+            target
+        };
+        let first = save("album", "v1", &[0]);
+        let changed = save("album", "v2", &[0]);
+        let other = save("trip", "v1", &[0]);
+        let latest = save("album", "v1", &[1, 2]);
+        assert!(!first.file.unwrap().exists());
+        let files = saved(dir.path());
+        assert_eq!(files.len(), 3);
+        for kept in [&changed, &other, &latest] {
+            let file = files.iter().find(|t| t.file == kept.file).unwrap();
+            assert_eq!(file.selected(), kept.selected());
+        }
     }
 
     #[test]

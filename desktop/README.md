@@ -181,6 +181,8 @@ Use **Refresh Status** to check progress. The app saves a private bookmark
 under `~/.local/state/gaga/restores` before submitting a request and checks
 S3 on launch. Bookmarks hold the URI, version, object identity, profile and
 region references, and index identity and row numbers for a selection.
+Requesting the same archive object again replaces its bookmark, including
+the saved selection.
 After reopening, choose **View Restores…** in the sidebar, then **Check →
 Open Archive**. The app checks the embedded index against your original
 selection. Extract the selected files normally or choose **Show All Files**.

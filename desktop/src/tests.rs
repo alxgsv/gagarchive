@@ -3153,6 +3153,74 @@ fn restore_retry_clears_the_previous_bookmark_warning(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn repeated_restore_requests_keep_one_bookmark_per_archive(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = Fixture::new(cx);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.restores.dir = Some(dir.path().to_owned());
+        });
+    });
+    for (name, profile, count) in [
+        ("lost", "first-role", 1),
+        ("denied", "first-role", 2),
+        ("lost", "second-role", 2),
+    ] {
+        ui.update(cx, |w, cx| {
+            w.press("cmd-shift-o", cx);
+            w.input(&format!("s3://photos/{name}.gga"), cx);
+            let field = ui.view.read(cx).s3_profile.clone();
+            field.update(cx, |input, cx| input.set_value(profile, w, cx));
+            w.render_frame(cx);
+            w.click("s3-restore", cx);
+        });
+        ui.update(cx, |w, cx| {
+            w.render_frame(cx);
+            w.click("restore-request", cx);
+        });
+        ui.update(cx, |w, cx| {
+            let view = ui.view.read(cx);
+            let panel = view.restores.panel.as_ref().unwrap();
+            assert!(panel.error.is_some() && panel.warning.is_none());
+            assert!(panel.target.file.as_ref().unwrap().exists());
+            assert_eq!(view.restores.bookmarks.len(), count, "{name}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count, "{name}");
+            w.press("escape", cx);
+        });
+    }
+    let posts = origin.trace().iter().filter(|r| r.method == "POST").count();
+    assert_eq!(posts, 3);
+    // The list must match the files, or a replaced entry would return on relaunch.
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            *view = Desktop::new(w, cx);
+            view.restores.dir = Some(dir.path().to_owned());
+            install_s3_client(view, crate::test_support::client(&origin));
+            view.load_restores(cx);
+        });
+    });
+    ui.update(cx, |_, cx| {
+        let saved: Vec<_> = ui
+            .view
+            .read(cx)
+            .restores
+            .bookmarks
+            .iter()
+            .map(|b| (b.target.uri.as_str(), b.target.profile.as_deref()))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                ("s3://photos/denied.gga", Some("first-role")),
+                ("s3://photos/lost.gga", Some("second-role")),
+            ]
+        );
+    });
+}
+
 fn pick_upload(ui: &Fixture, cx: &mut TestAppContext, path: &Path) {
     ui.update(cx, |w, cx| w.press("cmd-u", cx));
     cx.simulate_path_prompt_response(|options| {
