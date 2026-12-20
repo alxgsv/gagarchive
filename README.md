@@ -40,10 +40,18 @@ indexes, Kopia and other tools.
 
 ## Quick start
 
+### Mac app
+
+To work in a window instead of the terminal,
+[download Gagarchive for Mac](https://github.com/alxgsv/gagarchive/releases/download/v0.1.0/gaga-desktop-0.1.0-aarch64-apple-darwin.dmg).
+Open the disk image and drag Gagarchive to Applications. The app is signed and
+notarized. It needs Apple Silicon and macOS 12 or newer, but not the `gaga`
+command. See the [desktop guide](desktop/README.md) for what it can do.
+
+### Command line
+
 See the [0.1.0 release guide](docs/release.md) for package verification,
-installation, compatibility and recovery tests. The
-[desktop app](desktop/README.md#install) is a separate download for Macs with
-Apple Silicon. To build from this checkout,
+installation, compatibility and recovery tests. To build from this checkout,
 use Rust 1.94.1+ and a C toolchain on macOS or Linux.
 
 ```sh
