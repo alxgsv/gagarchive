@@ -51,7 +51,17 @@ jobs:
             --target-dir "${CARGO_TARGET_DIR:-$PWD/target}"
       - name: Package and qualify the Rust workspace and native CLI
         if: github.event_name == 'workflow_dispatch'
-        run: python3 release/package.py
+        # Build and run the CLI on Debian 12, so that it needs no newer glibc than 2.36.
+        run: |
+          mkdir -p target
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:$PWD" -w "$PWD" \
+            -v "${CARGO_HOME:-$HOME/.cargo}:/rust/cargo" \
+            -v "${RUSTUP_HOME:-$HOME/.rustup}:/rust/rustup:ro" \
+            -e HOME=/rust -e CARGO_HOME=/rust/cargo -e RUSTUP_HOME=/rust/rustup \
+            -e RUSTUP_TOOLCHAIN -e CARGO_TARGET_DIR="$PWD/target/debian-12" \
+            python:3.12-bookworm \
+            sh -c 'PATH="/rust/cargo/bin:$PATH" exec python3 release/package.py'
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
