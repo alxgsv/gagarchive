@@ -30,9 +30,9 @@ Local browsing needs no catalog, CLI installation or AWS credentials.
 Extraction preserves relative paths and refuses to overwrite existing
 files. After cancellation or failure, previously extracted files remain.
 
-### Keyboard
+### Keyboard and mouse
 
-| Key | Action |
+| Input | Action |
 | --- | --- |
 | **⌘O** / **⇧⌘O** | Open a local file / an S3 location |
 | **⌘N** / **⌘U** | Create an archive / upload an existing one to S3 |
@@ -40,6 +40,8 @@ files. After cancellation or failure, previously extracted files remain.
 | **⌘F**, then **↓** or **Enter** | Filter by a substring of the full path, then focus the results |
 | Arrow keys, **Page Up** / **Page Down** | Select a file or directory, change pages |
 | **Space**, **Shift+↑/↓** | Check an entry, extend a range |
+| Click a checkbox | Check or uncheck one entry |
+| **Shift-click** a row or checkbox | Extend a range |
 | **⌘-click** / **Ctrl-click** | Toggle one row |
 | **⌘A** / **Ctrl+A** | Select the current page |
 | **⌘I** | Show or hide the inspector, which totals multiple selected entries |

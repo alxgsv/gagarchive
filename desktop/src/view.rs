@@ -41,6 +41,10 @@ const RAIL_WIDTH: f32 = 76.;
 const RAIL_BELOW: f32 = 860.;
 const SHEET_MARGIN: f32 = 8.;
 
+/// The spacing of an entry row, which its checkbox also covers.
+const ROW_PADDING: f32 = 10.;
+const ROW_GAP: f32 = 8.;
+
 static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
@@ -241,6 +245,32 @@ impl Desktop {
                 .into_any_element();
         }
         fallback()
+    }
+
+    /// The checkbox of a row. The icon alone is a small target, so the clickable
+    /// area also covers the row's leading padding and the gap after the icon.
+    fn checkbox(&self, index: usize, row: &Row, cx: &Context<Self>) -> impl IntoElement {
+        let (icon, tint) = if self.checked.contains(&row.id) {
+            (IconName::SquareCheck, cx.theme().ring)
+        } else {
+            (IconName::Square, dim(cx))
+        };
+        h_flex()
+            .id(("entry-check", row.id))
+            .h_full()
+            .flex_shrink_0()
+            .ml(px(-ROW_PADDING))
+            .mr(px(-ROW_GAP))
+            .pl(px(ROW_PADDING))
+            .pr(px(ROW_GAP))
+            .child(Icon::new(icon).with_size(px(14.)).text_color(tint))
+            // Without the press, the row sees no click, which would clear the other
+            // checks, even when the button is released outside the checkbox.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_check(index, event.modifiers(), window, cx);
+            }))
+            .test_support()
     }
 
     /// A sidebar action. The folded sidebar shows the icon and moves the name
@@ -514,7 +544,6 @@ impl Desktop {
     fn entries(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let page = &self.page;
         let theme = cx.theme();
-        let quiet = dim(cx);
         let focused = self.focus.is_focused(window) && window.is_window_active();
         let rows = v_flex()
             .id("rows")
@@ -570,8 +599,8 @@ impl Desktop {
                     .relative()
                     .h(px(28.))
                     .flex_shrink_0()
-                    .px(px(10.))
-                    .gap(px(8.))
+                    .px(px(ROW_PADDING))
+                    .gap(px(ROW_GAP))
                     .rounded(px(7.))
                     .map(|r| {
                         if checked {
@@ -595,19 +624,7 @@ impl Desktop {
                                 .bg(theme.ring),
                         )
                     })
-                    .child(
-                        Icon::new(if checked {
-                            IconName::SquareCheck
-                        } else {
-                            IconName::Square
-                        })
-                        .with_size(px(14.))
-                        .text_color(if checked {
-                            theme.ring
-                        } else {
-                            quiet
-                        }),
-                    )
+                    .child(self.checkbox(index, row, cx))
                     .child(self.file_icon(row, 18., theme.muted_foreground))
                     .child(
                         div()
@@ -627,6 +644,7 @@ impl Desktop {
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.click_select(index, event.modifiers(), window, cx);
                     }))
+                    .test_support()
             }))
             .vertical_scrollbar(&self.scroll);
         v_flex()

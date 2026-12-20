@@ -801,18 +801,39 @@ impl Desktop {
         cx.notify();
     }
 
-    fn toggle_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Toggles only this entry, even when a modified row click would also check
+    /// the cursor row. Shift extends a range as it does on the row.
+    fn click_check(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if modifiers.alt || modifiers.function {
+            return;
+        }
+        if modifiers.shift {
+            self.click_select(index, modifiers, window, cx);
+        } else {
+            self.toggle_entry(index, window, cx);
+        }
+    }
+
+    fn toggle_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
         }
-        let Some(row) = self.page.rows.get(self.selected) else {
+        let Some(row) = self.page.rows.get(index) else {
             return;
         };
         let id = row.id;
+        self.selected = index;
         self.anchor = Some(id);
         if !self.checked.remove(&id) {
             self.checked.insert(id);
         }
+        self.scroll.scroll_to_item(index);
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -2677,7 +2698,7 @@ impl Desktop {
                 self.anchor = self.page.rows.get(self.selected).map(|row| row.id);
                 cx.notify();
             }
-            "space" if plain => self.toggle_selection(window, cx),
+            "space" if plain => self.toggle_entry(self.selected, window, cx),
             "a" if secondary_only => self.select_all_page(window, cx),
             "up" if shift_only => {
                 self.extend_selection(self.selected.saturating_sub(1), window, cx)

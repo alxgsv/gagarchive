@@ -2274,6 +2274,130 @@ fn pointer_modifiers_toggle_and_extend_selection(cx: &mut TestAppContext) {
     });
 }
 
+/// Opens an archive of the files `a` to `d`, whose row IDs are 0 to 3.
+fn open_four_files(cx: &mut TestAppContext) -> (Fixture, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let archive = root.path().join("checks.gga");
+    gaga_app::pack(
+        &PackOptions::new(&input, &archive),
+        &mut OperationContext::new(&mut |_| {}),
+    )
+    .unwrap();
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, archive);
+    (ui, root)
+}
+
+#[track_caller]
+fn assert_checked(ui: &Fixture, expected: &[usize], cx: &App) {
+    let mut checked: Vec<_> = ui.view.read(cx).checked.iter().copied().collect();
+    checked.sort_unstable();
+    assert_eq!(checked, expected);
+}
+
+#[gpui_kit::test]
+fn clicking_a_checkbox_toggles_only_that_entry(cx: &mut TestAppContext) {
+    use gpui_kit::Modifiers;
+    let (ui, _root) = open_four_files(cx);
+    let secondary = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    ui.update(cx, |w, cx| {
+        // The cursor starts on the first row, which must stay unchecked.
+        w.click(("entry-check", 2_usize), cx);
+        assert_checked(&ui, &[2], cx);
+        assert_eq!(ui.view.read(cx).selected, 2);
+        w.click(("entry-check", 3_usize), cx);
+        assert_checked(&ui, &[2, 3], cx);
+        w.click(("entry-check", 2_usize), cx);
+        assert_checked(&ui, &[3], cx);
+        w.press("space", cx);
+        assert_checked(&ui, &[2, 3], cx);
+        w.click_with_modifiers(("entry-check", 0_usize), shift, cx);
+        assert_checked(&ui, &[0, 1, 2, 3], cx);
+        assert_eq!(ui.view.read(cx).selected, 0);
+        w.click_with_modifiers(("entry-check", 1_usize), secondary, cx);
+        assert_checked(&ui, &[0, 2, 3], cx);
+        w.click_with_modifiers(("entry-check", 1_usize), alt, cx);
+        assert_checked(&ui, &[0, 2, 3], cx);
+        w.click(("entry", 1_usize), cx);
+        assert_checked(&ui, &[], cx);
+        assert_eq!(ui.view.read(cx).selected, 1);
+        w.click_with_modifiers(("entry-check", 3_usize), secondary, cx);
+        assert_checked(&ui, &[3], cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_checkbox_covers_the_leading_edge_of_its_row(cx: &mut TestAppContext) {
+    let (ui, _root) = open_four_files(cx);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let row = w.find(("entry", 1_usize)).bounds();
+        let check = w.find(("entry-check", 1_usize)).bounds();
+        assert_eq!(check.origin, row.origin);
+        assert_eq!(check.size, size(px(32.), row.size.height));
+        w.click(("entry-check", 0_usize), cx);
+        w.click_at(("entry", 1_usize), point(px(1.), px(1.)), cx);
+        assert_checked(&ui, &[0, 1], cx);
+        w.click_at(("entry", 1_usize), point(px(31.), px(27.)), cx);
+        assert_checked(&ui, &[0], cx);
+        w.click_at(("entry", 1_usize), point(px(33.), px(14.)), cx);
+        assert_checked(&ui, &[], cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_checkbox_press_released_elsewhere_keeps_the_checks(cx: &mut TestAppContext) {
+    let (ui, _root) = open_four_files(cx);
+    ui.update(cx, |w, cx| {
+        w.click(("entry-check", 0_usize), cx);
+        w.click(("entry-check", 2_usize), cx);
+        let check = w.find(("entry-check", 1_usize)).bounds().center();
+        for target in [
+            w.find(("entry", 1_usize)).bounds().center(),
+            w.find(("entry", 3_usize)).bounds().center(),
+        ] {
+            w.drag(check, target, cx);
+            assert_checked(&ui, &[0, 2], cx);
+            assert_eq!(ui.view.read(cx).selected, 2);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn checkboxes_follow_the_filter_and_the_lock(cx: &mut TestAppContext) {
+    let (ui, _root) = open_four_files(cx);
+    ui.update(cx, |w, cx| w.input("c", cx));
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert_eq!(ui.view.read(cx).page.rows.len(), 1);
+        // The row ID differs from its position on the page.
+        w.click(("entry-check", 2_usize), cx);
+        assert_checked(&ui, &[2], cx);
+        assert_eq!(ui.view.read(cx).selected, 0);
+        ui.view
+            .update(cx, |view, _| view.busy = Some(Busy::Choosing));
+        w.click(("entry-check", 2_usize), cx);
+        assert_checked(&ui, &[2], cx);
+    });
+}
+
 #[gpui_kit::test]
 fn modified_navigation_does_not_select_or_extract(cx: &mut TestAppContext) {
     let ui = Fixture::new(cx);
