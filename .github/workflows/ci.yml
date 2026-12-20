@@ -20,6 +20,8 @@ jobs:
       - run: python3 tests/generate_vectors.py --check
       - name: Test release packaging with simulated Apple tools
         run: python3 -B -m unittest -b release.test_package
+      - name: Test the install script
+        run: python3 -B -m unittest -b release.test_install
       - run: cargo fmt --all -- --check
       - run: rustfmt --edition 2024 --check --config skip_children=true release/*.rs
       - run: cargo fetch --locked

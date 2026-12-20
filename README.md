@@ -50,15 +50,22 @@ command. See the [desktop guide](desktop/README.md) for what it can do.
 
 ### Command line
 
-See the [0.1.0 release guide](docs/release.md) for package verification,
-installation, compatibility and recovery tests. To build from this checkout,
-use Rust 1.94.1+ and a C toolchain on macOS or Linux.
+Install `gaga` on a Mac with Apple Silicon or on x86-64 Linux with glibc 2.34
+or newer:
 
 ```sh
-git clone https://github.com/alxgsv/gagarchive
-cd gagarchive
-cargo install --locked --path crates/gaga-cli
+curl -fsSL https://raw.githubusercontent.com/alxgsv/gagarchive/main/install.sh | sh
 ```
+
+The [script](install.sh) checks the download and installs into `~/.local/bin`.
+On other systems, build `gaga` with Rust 1.94.1+ and a C toolchain:
+
+```sh
+cargo install --locked --git https://github.com/alxgsv/gagarchive gaga-cli
+```
+
+See the [release guide](docs/release.md) for installer options, manual
+installation, compatibility and recovery tests.
 
 Try it on a local directory. No AWS account is needed.
 

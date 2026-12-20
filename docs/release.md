@@ -19,7 +19,34 @@ come from local simulation.
   the CLI and libraries.
 - Language bindings follow a separate release schedule.
 
-## Verify and install
+## Install with the script
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alxgsv/gagarchive/main/install.sh | sh
+```
+
+The script finds the latest release for your system and checks its SHA-256.
+On macOS it also checks the Developer ID signature and the notarization.
+On Linux the checksum detects corruption only, because it comes from the same
+place as the download.
+
+It installs `gaga-<version>` into `~/.local/bin`, links `gaga` to it and adds
+the directory to PATH in your shell configuration. Run it again to upgrade.
+Older versions stay beside the new one, so you can finish their jobs.
+
+Pass options after `sh -s --`:
+
+| Option | Effect |
+| --- | --- |
+| `--version 0.1.0` | Install this release. Use it to go back to an older one. |
+| `--dir /usr/local/bin` | Install into another directory |
+| `--no-modify-path` | Leave the shell configuration alone |
+
+To uninstall, remove `gaga` and every `gaga-<version>` from that directory,
+then the `# Gagarchive` lines from your shell configuration. For fish, remove
+`~/.config/fish/conf.d/gaga.fish`.
+
+## Verify and install by hand
 
 Download the `gaga-cli` tarball for your host and `SHA256SUMS` together
 from a trusted source. The Linux build needs x86-64 and glibc 2.34 or newer.

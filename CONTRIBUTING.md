@@ -58,6 +58,21 @@ Manual dispatch of the Rust and format vectors workflow runs the packager
 on the Linux x64 runner and uploads a CI artifact. Publication and the
 [paid AWS check](docs/release.md#live-aws-check) are separate steps.
 
+### Installer
+
+The [install script](install.sh) reads the version from the `SHA256SUMS` file
+of the latest GitHub release. Every release marked as latest must therefore
+contain the `gaga-cli` tarballs for all hosts and one `SHA256SUMS` that merges
+the host manifests. Users get the script from `main`, so a change takes effect
+as soon as it is pushed.
+
+The tests serve made-up releases over loopback and replace `uname`, `codesign`
+and other system tools. They need no network.
+
+```sh
+python3 -B -m unittest -b release.test_install
+```
+
 ### Sign and notarize a macOS release
 
 Use a trusted Mac with Xcode, a valid Developer ID Application identity
