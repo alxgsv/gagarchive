@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
       RUSTUP_TOOLCHAIN: 1.91.0
     steps:
@@ -35,7 +35,7 @@ jobs:
       - run: cargo run --frozen -p gaga-core --example write
 
   python:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
       RUSTUP_TOOLCHAIN: 1.91.0
     defaults:
@@ -88,7 +88,7 @@ jobs:
           "$RUNNER_TEMP/local/bin/pytest"
 
   typescript:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
       RUSTUP_TOOLCHAIN: 1.91.0
     defaults:
@@ -117,7 +117,7 @@ jobs:
         run: node scripts/test.ts s3
 
   ruby:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
       RUSTUP_TOOLCHAIN: 1.91.0
     defaults:
