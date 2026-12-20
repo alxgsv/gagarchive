@@ -17,7 +17,9 @@ mod source;
 mod transfer;
 
 pub use multipart::{PartReceipt, SpoolUsage};
-pub use transfer::{ArchiveClass, Transfer, TransferOptions, TransferPlan, TransferReport};
+pub use transfer::{
+    ArchiveClass, Transfer, TransferOptions, TransferPlan, TransferReport, UploadSource,
+};
 
 pub use auth::AwsError;
 pub use source::S3Source;

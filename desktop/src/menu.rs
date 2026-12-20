@@ -8,6 +8,7 @@ gpui_kit::actions!(
         OpenArchive,
         OpenS3,
         NewArchive,
+        UploadArchive,
         OpenJobs,
         FindPath,
         ToggleInspector,
@@ -31,6 +32,7 @@ fn binding(cx: &App, keystrokes: &str, action: impl Action + 'static) -> KeyBind
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         binding(cx, "secondary-n", NewArchive),
+        binding(cx, "secondary-u", UploadArchive),
         binding(cx, "secondary-o", OpenArchive),
         binding(cx, "secondary-shift-o", OpenS3),
         binding(cx, "secondary-j", OpenJobs),
@@ -66,6 +68,7 @@ pub fn init(cx: &mut App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Archive…", NewArchive),
+            MenuItem::action("Upload Archive to S3…", UploadArchive),
             MenuItem::action("Open…", OpenArchive),
             MenuItem::action("Open S3 Location…", OpenS3),
             MenuItem::action("Jobs…", OpenJobs),
@@ -111,6 +114,7 @@ impl Desktop {
                     this.open_s3_panel(w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &NewArchive, w, cx| this.new_archive(w, cx)))
+                .on_action(cx.listener(|this, _: &UploadArchive, w, cx| this.upload_archive(w, cx)))
                 .on_action(cx.listener(|this, _: &OpenJobs, window, cx| this.open_jobs(window, cx)))
             })
             .when(idle && self.browser.is_some(), |root| {

@@ -12,8 +12,7 @@ cargo run --locked --manifest-path desktop/Cargo.toml
 
 This preview keeps one listing in memory, up to 100,000 entries and
 16 MiB of UTF-8 path names. Use the [CLI](../docs/cli.md) for larger listings,
-globs, uploading existing local archives to S3 and direct S3 packing options
-outside the app.
+globs and direct S3 packing options outside the app.
 
 ## Browse and extract
 
@@ -33,7 +32,8 @@ files. After cancellation or failure, previously extracted files remain.
 | Key | Action |
 | --- | --- |
 | **⌘O** / **⇧⌘O** | Open a local file / an S3 location |
-| **⌘N** / **⌘J** | Create an archive / show jobs |
+| **⌘N** / **⌘U** | Create an archive / upload an existing one to S3 |
+| **⌘J** | Show jobs |
 | **⌘F**, then **↓** or **Enter** | Filter by a substring of the full path, then focus the results |
 | Arrow keys, **Page Up** / **Page Down** | Select a file or directory, change pages |
 | **Space**, **Shift+↑/↓** | Check an entry, extend a range |
@@ -68,6 +68,22 @@ resumable `UploadJobs` job in the shared **Jobs** panel when **Resumable**
 is on. Standard archives open in the browser. Deep Archive creations open
 their `.ggi` index for browsing and selection. Credentials stay in the native AWS
 provider.
+
+## Upload an existing archive
+
+To upload an existing local archive, choose **Upload to S3…** on the
+welcome screen or below an open archive. **⌘U** or **File > Upload Archive
+to S3…** opens the file picker. The entire `.gga` is uploaded unchanged,
+even when the listing is filtered. The app publishes the embedded index as
+a separate Standard `.ggi` and ignores any local sidecar.
+
+Enter a full destination such as `s3://bucket/backup/photos.gga`, or keep
+the filename by entering `s3://bucket` or `s3://bucket/backup/`. Choose
+**Review Estimate** to confirm both resolved keys and file sizes without
+sending S3 requests, then **Start Upload**. The same AWS settings, storage
+classes and **Resumable** option apply. Existing objects are never
+overwritten. After upload, the app opens the Standard archive or the index
+for Deep Archive.
 
 ## Open an S3 location
 

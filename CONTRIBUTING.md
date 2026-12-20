@@ -130,7 +130,10 @@ tests check the estimate flow without S3 requests, profile and region
 forwarding, storage-class selection, destination validation and client
 errors, Standard archive opening, Deep Archive opening its `.ggi` index,
 resumable creation through `UploadJobs`, and pause routing for an in-flight
-S3 creation job. Restore tests use loopback S3 to check HEAD-only review,
+S3 creation job. Upload tests exercise the file picker and the open archive
+action, compare the uploaded archive and index byte for byte, and replace
+the reviewed file before starting both one-shot and resumable transfers.
+Restore tests use loopback S3 to check HEAD-only review,
 explicit submission, loss of a response, expiry, mismatched indexes and
 relaunch with a pinned version and multiple selected files. Run
 `cargo test --frozen --manifest-path desktop/Cargo.toml restore_` from the

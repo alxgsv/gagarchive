@@ -110,6 +110,20 @@ impl UploadJobs {
         options: UploadJobOptions,
         ctx: &OperationContext<'_>,
     ) -> Result<String> {
+        self.create_upload_checked(client, path, destination, options, None, ctx)
+    }
+
+    /// Compare the reviewed source against the same open file that will be
+    /// verified and recorded in the job, before publishing any journal.
+    pub fn create_upload_checked(
+        &self,
+        client: &S3Client,
+        path: impl AsRef<Path>,
+        destination: S3Uri,
+        options: UploadJobOptions,
+        expected: Option<&super::UploadSource>,
+        ctx: &OperationContext<'_>,
+    ) -> Result<String> {
         let path = std::env::current_dir()
             .map_err(io_error("resolve local archive"))?
             .join(path);
@@ -124,6 +138,9 @@ impl UploadJobs {
             options.limits,
             ctx,
         )?;
+        if let Some(expected) = expected {
+            transfer.check_upload_source(expected)?;
+        }
         let (dir, plan, source_id, digest) = transfer.prepare_job(&ctx.cancellation)?;
         self.create(
             client,

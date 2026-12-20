@@ -75,8 +75,24 @@ enum Input {
     Upload(Box<Existing>),
 }
 
+/// Identity of the open file and embedded index used for an upload estimate.
+/// Compare against a fresh plan before accepting a previously reviewed upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadSource {
+    identity: String,
+    archive_id: [u8; 16],
+    root_digest: [u8; 32],
+}
+
+impl UploadSource {
+    pub fn matches_listing(&self, listing: &crate::ReadReport) -> bool {
+        self.archive_id == listing.info.archive_id && self.root_digest == listing.root_digest
+    }
+}
+
 struct Existing {
     file: File,
+    root_digest: [u8; 32],
     state: Metadata,
     report: PackReport,
     limits: Limits,
@@ -211,6 +227,7 @@ impl S3Client {
             job,
             Input::Upload(Box::new(Existing {
                 file,
+                root_digest: reader.root_digest(),
                 state,
                 report,
                 limits,
@@ -439,6 +456,34 @@ impl Existing {
     }
 }
 impl Transfer {
+    /// Direct packs have no existing archive to pin.
+    pub fn upload_source(&self) -> Option<UploadSource> {
+        let Input::Upload(existing) = &self.source else {
+            return None;
+        };
+        Some(UploadSource {
+            identity: super::jobs::identity(&existing.state),
+            archive_id: existing.report.archive_id,
+            root_digest: existing.root_digest,
+        })
+    }
+
+    pub fn check_upload_source(&self, expected: &UploadSource) -> Result<()> {
+        let Some(actual) = self.upload_source() else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "expected a local archive",
+            ));
+        };
+        if &actual != expected {
+            return Err(Error::new(
+                ErrorKind::SourceChanged,
+                "local archive changed since upload estimate",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn plan(&self) -> &TransferPlan {
         &self.plan
     }

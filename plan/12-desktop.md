@@ -62,6 +62,10 @@ return later to browse or recover a file without using the terminal.
   one-shot transfers or resumable `UploadJobs` jobs, preserve pause, resume
   and cancel in the shared Jobs panel, and open Standard archives or
   detached `.ggi` indexes when creation finishes.
+- [x] Upload existing local archives from the file picker or open listing
+  through the S3 estimate panel. Resolve bucket and prefix destinations,
+  check the reviewed source before transfer, and publish the embedded
+  index alongside the original archive in one-shot or resumable mode.
 - [x] Connect [S3 restore](../desktop/src/restore.rs) to the Application API
   with native AWS profiles. Review the whole archive size, selected bytes,
   retrieval tier, duration and expiration. Require explicit submission and
@@ -84,8 +88,6 @@ deferred until after the first release.
 - [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
   pause, resume, cancel, setup, and restore methods used by headless callers.
   Keep retries, safe extraction, and SQLite access in the libraries.
-- [ ] Support uploading existing local archives from the desktop with the
-  same S3 destination and estimate review flow.
 - [ ] Show persisted retry/error state for S3 jobs when the library exposes
   it, separate from transient action errors.
 - [ ] Preview available file contents and support the shared glob selection

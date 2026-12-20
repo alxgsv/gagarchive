@@ -1076,6 +1076,7 @@ fn cancelling_resumable_creation_before_job_reports_it(cx: &mut TestAppContext) 
 #[test]
 fn create_job_error_notice_avoids_double_period() {
     let notice = super::create_job_error_notice(
+        "Archive creation",
         "archive.gga",
         "p-0123456789abcdefghij",
         "The source changed.",
@@ -2645,11 +2646,11 @@ fn s3_location_parse_trims_optional_aws_settings_and_validates_extension() {
         );
     }
     let destination =
-        super::S3Location::parse_archive_destination("s3://photos/out.gga", "", "").unwrap();
+        super::S3Location::parse_archive_destination("s3://photos/out.gga", "", "", false).unwrap();
     assert_eq!(destination.uri.key(), "out.gga");
     for invalid in ["s3://photos/out.ggi", "s3://photos/out.GGA", "s3://photos/"] {
         assert!(
-            super::S3Location::parse_archive_destination(invalid, "", "").is_err(),
+            super::S3Location::parse_archive_destination(invalid, "", "", false).is_err(),
             "{invalid}"
         );
     }
@@ -3150,4 +3151,330 @@ fn restore_retry_clears_the_previous_bookmark_warning(cx: &mut TestAppContext) {
         assert!(panel.warning.is_none());
         assert!(panel.error.is_some());
     });
+}
+
+fn pick_upload(ui: &Fixture, cx: &mut TestAppContext, path: &Path) {
+    ui.update(cx, |w, cx| w.press("cmd-u", cx));
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![path.to_owned()])
+    });
+    cx.run_until_parked();
+}
+
+fn advance_s3_panel(ui: &Fixture, cx: &mut TestAppContext) {
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("create-destination", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn upload_picker_reviews_resolved_keys_then_uploads_unchanged(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("copy.gga");
+    fs::copy(vector("single.gga"), &path).unwrap();
+    fs::write(path.with_extension("ggi"), "ignore this stale index").unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+    });
+    pick_upload(&ui, cx, &path);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.find_all_by_label("Auto").is_empty());
+        assert!(w.find_all_by_label("Local file").is_empty());
+        w.input("s3://photos/backup/", cx);
+    });
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let options = ui.view.read(cx).create_options.as_ref().unwrap();
+        let estimate = options.s3_estimate.as_ref().unwrap();
+        assert_eq!(estimate.archive(), "s3://photos/backup/copy.gga");
+        assert_eq!(estimate.index(), "s3://photos/backup/copy.ggi");
+        assert_eq!(
+            estimate.max_archive_bytes,
+            fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(
+            estimate.max_index_bytes,
+            fs::metadata(vector("single.ggi")).unwrap().len()
+        );
+        assert_eq!(w.find_all_by_label("Start Upload").len(), 1);
+        w.click("storage-standard", cx);
+        assert!(
+            ui.view
+                .read(cx)
+                .create_options
+                .as_ref()
+                .unwrap()
+                .s3_estimate
+                .is_none()
+        );
+    });
+    advance_s3_panel(&ui, cx);
+    assert!(server.state.lock().unwrap().events.is_empty());
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(
+            view.notice
+                .as_ref()
+                .unwrap()
+                .contains("Uploaded s3://photos/backup/copy.gga"),
+            "{:?}",
+            view.notice
+        );
+        let browser = view.browser.as_ref().unwrap();
+        assert_eq!(browser.name, "s3://photos/backup/copy.gga");
+        assert!(browser.local_archive().is_none());
+    });
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.objects["backup/copy.gga"].data,
+        fs::read(vector("single.gga")).unwrap()
+    );
+    assert_eq!(
+        state.objects["backup/copy.ggi"].data,
+        fs::read(vector("single.ggi")).unwrap()
+    );
+    assert!(
+        state.objects["backup/copy.gga"]
+            .headers
+            .contains("x-amz-storage-class: STANDARD")
+    );
+    assert_eq!(
+        fs::read_to_string(path.with_extension("ggi")).unwrap(),
+        "ignore this stale index"
+    );
+}
+
+#[gpui_kit::test]
+fn upload_open_archive_creates_resumable_job_and_opens_deep_index(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.open(cx, "unicode.gga");
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(root.path().to_owned());
+            install_s3_client(view, client);
+        });
+        w.input("caf", cx);
+        w.render_frame(cx);
+        w.click("upload-current", cx);
+    });
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.input("s3://photos/cold.gga", cx);
+        w.click("resumable", cx);
+    });
+    advance_s3_panel(&ui, cx);
+    let jobs = UploadJobs::new(root.path()).unwrap();
+    assert!(jobs.list().unwrap().is_empty());
+    assert!(server.state.lock().unwrap().events.is_empty());
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert_eq!(
+            view.browser.as_ref().unwrap().name,
+            "s3://photos/cold.ggi",
+            "{:?}",
+            view.notice
+        );
+        assert!(view.notice.as_ref().unwrap().contains("Uploaded"));
+        assert!(view.has_detached_index());
+    });
+    let jobs = jobs.list().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(!jobs[0].direct_pack);
+    assert_eq!(jobs[0].phase, JobPhase::Completed);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.objects["cold.gga"].data,
+        fs::read(vector("unicode.gga")).unwrap()
+    );
+    assert_eq!(
+        state.objects["cold.ggi"].data,
+        fs::read(vector("unicode.ggi")).unwrap()
+    );
+    assert!(
+        state.objects["cold.gga"]
+            .headers
+            .contains("x-amz-storage-class: DEEP_ARCHIVE")
+    );
+    assert!(
+        state.objects["cold.ggi"]
+            .headers
+            .contains("x-amz-storage-class: STANDARD")
+    );
+    assert!(!state.events.iter().any(|event| event == "GET cold.gga"));
+}
+
+#[gpui_kit::test]
+fn resumable_upload_estimate_reports_missing_or_non_file_source(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("copy.gga");
+    fs::copy(vector("single.gga"), &path).unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(root.path().join("jobs"));
+            install_s3_client(view, client);
+        });
+    });
+    pick_upload(&ui, cx, &path);
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.input("s3://photos/", cx);
+        w.click("resumable", cx);
+    });
+    fs::remove_file(&path).unwrap();
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |_, cx| {
+        let options = ui.view.read(cx).create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert_eq!(
+            options.error.as_deref(),
+            Some("The selected path no longer exists.")
+        );
+    });
+
+    fs::create_dir(&path).unwrap();
+    ui.update(cx, |_, cx| {
+        ui.view
+            .update(cx, |view, _| view.jobs_dir = Some(path.join("jobs")));
+    });
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |_, cx| {
+        let options = ui.view.read(cx).create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert_eq!(
+            options.error.as_deref(),
+            Some("Choose a regular .gga file to upload.")
+        );
+    });
+    assert!(server.state.lock().unwrap().events.is_empty());
+}
+
+#[gpui_kit::test]
+fn upload_rejects_replaced_source_after_review(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("copy.gga");
+    let jobs_dir = root.path().join("jobs");
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new_sized(cx, 1000., 900.);
+    ui.update(cx, |_, cx| {
+        ui.view.update(cx, |view, _| {
+            view.jobs_dir = Some(jobs_dir.clone());
+            install_s3_client(view, client);
+        });
+    });
+    fs::copy(vector("single.gga"), &path).unwrap();
+    for resumable in [false, true] {
+        pick_upload(&ui, cx, &path);
+        ui.update(cx, |w, cx| {
+            w.render_frame(cx);
+            w.input("s3://photos", cx);
+            if resumable {
+                w.click("resumable", cx);
+            }
+        });
+        advance_s3_panel(&ui, cx);
+        let replacement = root.path().join("new.gga");
+        fs::copy(vector("single.gga"), &replacement).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        advance_s3_panel(&ui, cx);
+        ui.update(cx, |_, cx| {
+            let view = ui.view.read(cx);
+            assert!(
+                view.notice
+                    .as_ref()
+                    .is_some_and(|msg| msg.contains("changed after review")),
+                "{:?}",
+                view.notice
+            );
+        });
+        assert!(server.state.lock().unwrap().events.is_empty());
+    }
+    assert!(
+        UploadJobs::new(jobs_dir)
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[gpui_kit::test]
+fn upload_requires_an_archive_and_a_valid_embedded_index(cx: &mut TestAppContext) {
+    let ui = Fixture::new_sized(cx, 680., 520.);
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    ui.update(cx, |w, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+        w.render_frame(cx);
+        w.click("upload-archive", cx);
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![vector("single.ggi")]));
+    cx.run_until_parked();
+    ui.update(cx, |_, cx| {
+        let view = ui.view.read(cx);
+        assert!(view.create_options.is_none());
+        assert!(view.notice.as_ref().unwrap().contains(".gga"));
+    });
+    ui.open(cx, "single.ggi");
+    ui.update(cx, |w, cx| {
+        assert!(w.find_all_by_label("Upload to S3…").is_empty());
+        w.press("cmd-u", cx);
+    });
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    pick_upload(&ui, cx, &vector("invalid/footer.gga"));
+    ui.update(cx, |w, cx| w.input("s3://photos/out.gga", cx));
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |w, cx| {
+        let view = ui.view.read(cx);
+        let options = view.create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert!(options.error.is_some());
+        assert_eq!(view.browser.as_ref().unwrap().name, "single.ggi");
+        w.press("escape", cx);
+    });
+    assert!(server.state.lock().unwrap().events.is_empty());
+}
+
+#[gpui_kit::test]
+fn upload_open_archive_rejects_a_different_listing_before_review(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.gga");
+    fs::copy(vector("single.gga"), &path).unwrap();
+    let server = crate::test_support::upload_fixture::Server::start();
+    let client = crate::test_support::upload_client(&server);
+    let ui = Fixture::new(cx);
+    ui.drop_file(cx, path.clone());
+    fs::copy(vector("unicode.gga"), &path).unwrap();
+    ui.update(cx, |w, cx| {
+        ui.view
+            .update(cx, |view, _| install_s3_client(view, client));
+        w.render_frame(cx);
+        w.click("upload-current", cx);
+    });
+    ui.update(cx, |w, cx| w.input("s3://photos/", cx));
+    advance_s3_panel(&ui, cx);
+    ui.update(cx, |_, cx| {
+        let options = ui.view.read(cx).create_options.as_ref().unwrap();
+        assert!(options.s3_estimate.is_none());
+        assert!(options.error.as_ref().unwrap().contains("Reopen"));
+    });
+    assert!(server.state.lock().unwrap().events.is_empty());
 }

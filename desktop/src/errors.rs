@@ -129,21 +129,31 @@ pub fn explain(e: Error) -> String {
         ErrorKind::AlreadyExists => {
             "The destination already exists and will not be overwritten. Choose another location."
         }
+        ErrorKind::SourceChanged if e.operation() == "local archive changed since upload estimate" => {
+            "The local archive changed after review. Review a new estimate before uploading."
+        }
+        ErrorKind::SourceChanged if e.operation() == "local archive changed since opening" => {
+            "The local archive changed. Reopen it before uploading."
+        }
         ErrorKind::SourceChanged if e.operation() == "source changed during packing" => {
             "The source changed while creating the archive. Start a new archive or upload."
         }
-        ErrorKind::SourceChanged
-            if matches!(
-                e.operation(),
-                "local archive changed since job creation" | "local archive changed during transfer"
-            ) =>
-        {
+        ErrorKind::SourceChanged if e.operation() == "local archive changed during transfer" => {
+            "The local archive changed during upload. Start a new upload."
+        }
+        ErrorKind::SourceChanged if e.operation() == "local archive changed since job creation" => {
             "The local archive changed after this upload job was created. Start a new upload."
         }
         ErrorKind::SourceChanged if e.operation() == "output directory changed" => {
             "The destination folder changed. Check it before extracting again."
         }
         ErrorKind::SourceChanged => "The archive or index changed. Open it again.",
+        ErrorKind::Unsupported if e.operation() == "expected an S3 destination ending in .gga" => {
+            "Enter a full S3 destination with a filename ending in .gga."
+        }
+        ErrorKind::Unsupported if e.operation() == "upload a regular archive file" => {
+            "Choose a regular .gga file to upload."
+        }
         ErrorKind::Unsupported if e.operation() == "source contains a link or special file" => {
             "The selected folder contains a link or special file, which cannot be archived."
         }
@@ -171,7 +181,9 @@ pub fn explain(e: Error) -> String {
         {
             "Some names cannot be represented in this archive format."
         }
-        ErrorKind::Unavailable if e.operation() == "open input without following links" => {
+        ErrorKind::Unavailable
+            if matches!(e.operation(), "open input without following links" | "resolve source path") =>
+        {
             if io_raw == Some(SYMLINK_LOOP) {
                 "Links and special files are not supported. Choose a regular file instead."
             } else {
@@ -259,13 +271,15 @@ mod tests {
             )
             .contains("Links and special files")
         );
-        assert!(
-            explain(
-                Error::new(ErrorKind::Unavailable, "open input without following links")
-                    .with_source(io::Error::new(io::ErrorKind::NotFound, "missing"))
-            )
-            .contains("no longer exists")
-        );
+        for operation in ["open input without following links", "resolve source path"] {
+            assert!(
+                explain(
+                    Error::new(ErrorKind::Unavailable, operation)
+                        .with_source(io::Error::new(io::ErrorKind::NotFound, "missing"))
+                )
+                .contains("no longer exists")
+            );
+        }
         assert!(
             explain(
                 Error::new(ErrorKind::Unavailable, "open input without following links")
@@ -324,12 +338,12 @@ mod tests {
             explain(Error::new(ErrorKind::NotFound, "unknown upload job"))
                 .contains("S3 job no longer exists")
         );
-        assert!(
+        assert_eq!(
             explain(Error::new(
                 ErrorKind::SourceChanged,
                 "local archive changed since job creation"
-            ))
-            .contains("Start a new upload")
+            )),
+            "The local archive changed after this upload job was created. Start a new upload."
         );
         for operation in [
             "verify journaled upload bytes",
@@ -354,12 +368,12 @@ mod tests {
             ))
             .contains("published S3 object could not be verified")
         );
-        assert!(
+        assert_eq!(
             explain(Error::new(
                 ErrorKind::SourceChanged,
                 "local archive changed during transfer"
-            ))
-            .contains("Start a new upload")
+            )),
+            "The local archive changed during upload. Start a new upload."
         );
     }
 

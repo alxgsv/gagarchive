@@ -302,6 +302,11 @@ impl Desktop {
     ) -> AnyElement {
         let theme = cx.theme();
         let estimate = options.s3_estimate.as_ref();
+        let destination_hint = if options.is_upload() {
+            "Enter a .gga key or keep the filename with s3://my-archive/archives/"
+        } else {
+            "Example: s3://my-archive/archives/photos.2024.gga"
+        };
         let line = |label: &'static str, value: String| {
             h_flex()
                 .items_start()
@@ -339,7 +344,7 @@ impl Desktop {
                         div()
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
-                            .child("Example: s3://my-archive/archives/photos.2024.gga"),
+                            .child(destination_hint),
                     ),
             )
             .child(
@@ -423,6 +428,7 @@ impl Desktop {
                     ),
             )
             .when_some(estimate, |section, estimate| {
+                let bound = if options.is_upload() { "" } else { "≤ " };
                 section.child(
                     v_flex()
                         .p_3()
@@ -451,9 +457,9 @@ impl Desktop {
                             format!("{} (STANDARD)", estimate.index()),
                         ))
                         .child(line(
-                            "Encoded size",
+                            if options.is_upload() { "Size" } else { "Encoded size" },
                             format!(
-                                "≤ {} archive · ≤ {} index",
+                                "{bound}{} archive · {bound}{} index",
                                 bytes(estimate.max_archive_bytes),
                                 bytes(estimate.max_index_bytes)
                             ),
@@ -477,7 +483,8 @@ impl Desktop {
             &self.busy,
             Some(Busy::Estimating { token }) if token.check().is_err()
         );
-        let s3 = options.s3_destination;
+        let s3 = options.is_s3();
+        let upload = options.is_upload();
         let job_store_available = self.jobs_dir.is_some();
         let source_name = options
             .source
@@ -505,7 +512,11 @@ impl Desktop {
             "Estimating…"
         } else if s3 {
             if options.s3_estimate.is_some() {
-                "Start S3 Creation"
+                if upload {
+                    "Start Upload"
+                } else {
+                    "Start S3 Creation"
+                }
             } else {
                 "Review Estimate"
             }
@@ -539,7 +550,7 @@ impl Desktop {
                                 div()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("New Archive"),
+                                    .child(if upload { "Upload Archive to S3" } else { "New Archive" }),
                             )
                             .child(
                                 div()
@@ -562,7 +573,12 @@ impl Desktop {
                             .overflow_y_scrollbar()
                             .gap_3()
                             .pr_1()
-                            .child(
+                            .when(upload, |panel| {
+                                panel.child(div().text_size(px(12.)).child(
+                                    "Uploads the entire .gga unchanged and publishes a copy of its embedded index.",
+                                ))
+                            })
+                            .when(!upload, |panel| panel.child(
                                 v_flex()
                                     .gap_2()
                                     .child(
@@ -613,11 +629,11 @@ impl Desktop {
                                             .text_color(theme.muted_foreground)
                                             .child(destination_hint),
                                     ),
-                            )
+                            ))
                             .when(s3, |panel| {
                                 panel.child(self.creation_s3_section(options, busy, cx))
                             })
-                            .child(
+                            .when(!upload, |panel| panel.child(
                                 v_flex()
                                     .gap_2()
                                     .child(
@@ -654,7 +670,7 @@ impl Desktop {
                                             .text_color(theme.muted_foreground)
                                             .child(compression_hint),
                                     ),
-                            )
+                            ))
                             .when(!s3, |panel| {
                                 panel.child(
                                     v_flex()
@@ -723,7 +739,7 @@ impl Desktop {
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .child(if !job_store_available {
-                                                "Set GAGA_JOBS_DIR to use resumable packing."
+                                                "Set GAGA_JOBS_DIR to use resumable jobs."
                                             } else if options.resumable {
                                                 if s3 {
                                                     "Keeps the S3 upload resumable from the shared Jobs panel."
@@ -1494,7 +1510,7 @@ impl Desktop {
                             .primary()
                             .small()
                             .rounded(px(7.))
-                            .w(px(146.))
+                            .w(px(120.))
                             .h(px(28.))
                             .label("Open File…"),
                     )
@@ -1503,7 +1519,7 @@ impl Desktop {
                             .secondary()
                             .small()
                             .rounded(px(7.))
-                            .w(px(146.))
+                            .w(px(120.))
                             .h(px(28.))
                             .label("New Archive…"),
                     )
@@ -1512,16 +1528,27 @@ impl Desktop {
                             .secondary()
                             .small()
                             .rounded(px(7.))
-                            .w(px(146.))
+                            .w(px(120.))
                             .h(px(28.))
                             .label("Open S3…"),
+                    )
+                    .child(
+                        Button::new("upload-archive")
+                            .secondary()
+                            .small()
+                            .rounded(px(7.))
+                            .w(px(120.))
+                            .h(px(28.))
+                            .label("Upload to S3…")
+                            .disabled(self.is_locked())
+                            .on_click(cx.listener(|this, _, w, cx| this.upload_archive(w, cx))),
                     )
                     .child(
                         self.jobs_button(cx)
                             .secondary()
                             .small()
                             .rounded(px(7.))
-                            .w(px(146.))
+                            .w(px(120.))
                             .h(px(28.))
                             .label("Jobs…"),
                     ),
@@ -1690,6 +1717,20 @@ impl Desktop {
                 )
             })
             .child(label)
+            .when(
+                self.browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.local_archive().is_some()),
+                |bar| {
+                    bar.child(
+                        Button::new("upload-current")
+                            .small()
+                            .label("Upload to S3…")
+                            .disabled(self.is_locked())
+                            .on_click(cx.listener(|this, _, w, cx| this.upload_current(w, cx))),
+                    )
+                },
+            )
             .when(self.has_detached_index(), |bar| {
                 bar.child(
                     Button::new("index-restore")

@@ -103,6 +103,17 @@ impl Browser {
         })
     }
 
+    pub fn local_archive(&self) -> Option<&Path> {
+        match &self.options.source {
+            gaga_app::ArchiveSource::Local(path)
+                if self.report.pairing != Pairing::Unchecked && super::is_archive_path(path) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }

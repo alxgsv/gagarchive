@@ -72,6 +72,41 @@ fn tiny_upload_preserves_bytes_and_checks_both_names() -> Result<()> {
 }
 
 #[test]
+fn upload_source_check_distinguishes_direct_pack_from_replaced_file() -> Result<()> {
+    let server = Server::start();
+    let client = client(&server);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source.gga");
+    let other = root.path().join("other.gga");
+    let bytes = include_bytes!("../../../tests/vectors/single.gga");
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&other, bytes).unwrap();
+    let mut ignore = |_| {};
+    let ctx = OperationContext::new(&mut ignore);
+    let dest: S3Uri = "s3://photos/out.gga".parse()?;
+    let upload = |source| {
+        client.upload(
+            source,
+            dest.clone(),
+            settings(&root),
+            Limits::default(),
+            &ctx,
+        )
+    };
+    let expected = upload(&path)?.upload_source().unwrap();
+    upload(&path)?.check_upload_source(&expected)?;
+    let changed = upload(&other)?.check_upload_source(&expected).unwrap_err();
+    assert_eq!(changed.kind(), ErrorKind::SourceChanged);
+
+    let pack = client.pack(&PackOptions::s3(&path, dest), settings(&root), &ctx)?;
+    let error = pack.check_upload_source(&expected).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(error.operation(), "expected a local archive");
+    assert!(server.state.lock().unwrap().events.is_empty());
+    Ok(())
+}
+
+#[test]
 fn pack_splits_a_frame_and_preserves_pair() -> Result<()> {
     let server = Server::start();
     let root = tempfile::tempdir().unwrap();
