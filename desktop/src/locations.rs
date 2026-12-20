@@ -28,12 +28,41 @@ impl Address {
         let uri: S3Uri = uri.trim().parse().map_err(|_| {
             "Enter an S3 location like s3://bucket/, s3://bucket/folder/ or s3://bucket/archive.gga."
         })?;
+        let address = Self::from_uri(&uri, profile, region, version)?;
+        if address.folder() {
+            if address.version.is_some() {
+                return Err("Clear the version ID to browse a bucket or folder.".into());
+            }
+            if uri.key().starts_with(".gaga/jobs/") {
+                return Err("Choose a folder outside the temporary S3 staging area.".into());
+            }
+        } else {
+            S3Location::parse(&address.uri, profile, region)
+                .map_err(|_| "Use a folder ending in / or an object ending in .gga or .ggi.")?;
+        }
+        Ok(address)
+    }
+
+    pub fn parse_setup(uri: &str, profile: &str, region: &str) -> Result<Self, String> {
+        let hint =
+            "Enter a bucket like s3://bucket or a folder ending in / like s3://bucket/folder/.";
+        let uri: S3Uri = uri.trim().parse().map_err(|_| hint)?;
+        if !uri.key().is_empty() && !uri.key().ends_with('/') {
+            return Err(hint.into());
+        }
+        uri.validate_setup_prefix().map_err(|_| {
+            "Use a general purpose bucket or folder outside .gaga/jobs/ with room for archive names."
+        })?;
+        Self::from_uri(&uri, profile, region, "")
+    }
+
+    fn from_uri(uri: &S3Uri, profile: &str, region: &str, version: &str) -> Result<Self, String> {
         let optional = |value: &str| {
             let value = value.trim();
             (!value.is_empty()).then(|| value.to_owned())
         };
         let address = Self {
-            uri: browser::s3_name(&uri),
+            uri: browser::s3_name(uri),
             profile: optional(profile),
             region: optional(region),
             version: optional(version),
@@ -45,17 +74,6 @@ impl Address {
             || address.uri.contains(char::is_control)
         {
             return Err("Use a single line for each S3 setting.".into());
-        }
-        if address.folder() {
-            if address.version.is_some() {
-                return Err("Clear the version ID to browse a bucket or folder.".into());
-            }
-            if uri.key().starts_with(".gaga/jobs/") {
-                return Err("Choose a folder outside the temporary S3 staging area.".into());
-            }
-        } else {
-            S3Location::parse(&address.uri, profile, region)
-                .map_err(|_| "Use a folder ending in / or an object ending in .gga or .ggi.")?;
         }
         Ok(address)
     }
@@ -286,11 +304,9 @@ impl Desktop {
 
     pub(super) fn close_locations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.locations.dialog = None;
-        if self
-            .s3_open
-            .as_ref()
-            .is_some_and(|panel| panel.folder.is_some())
-        {
+        if self.s3_open.as_ref().is_some_and(|panel| {
+            panel.folder.is_some() || matches!(panel.setup, Some(super::setup::Wizard::Review(_)))
+        }) {
             self.focus.focus(window, cx);
         } else {
             let field = if self.create_options.is_some() {
@@ -358,6 +374,18 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .s3_open
+            .as_ref()
+            .is_some_and(|panel| panel.setup.is_some())
+            && !address.folder()
+        {
+            if let Some(dialog) = &mut self.locations.dialog {
+                dialog.error = Some("Choose a bucket or folder for AWS setup.".into());
+            }
+            cx.notify();
+            return;
+        }
         if let Some(options) = &mut self.create_options {
             let uri = match address.destination(options) {
                 Ok(uri) => uri,

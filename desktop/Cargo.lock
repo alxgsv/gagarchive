@@ -2790,6 +2790,7 @@ dependencies = [
 name = "gaga-desktop"
 version = "0.1.0"
 dependencies = [
+ "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
  "base64 0.23.1",

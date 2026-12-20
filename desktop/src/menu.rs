@@ -7,6 +7,7 @@ gpui_kit::actions!(
     [
         OpenArchive,
         OpenS3,
+        SetupAws,
         NewArchive,
         UploadArchive,
         OpenJobs,
@@ -71,6 +72,7 @@ pub fn init(cx: &mut App) {
             MenuItem::action("Upload Archive to S3…", UploadArchive),
             MenuItem::action("Open…", OpenArchive),
             MenuItem::action("Open S3 Location…", OpenS3),
+            MenuItem::action("Set Up AWS…", SetupAws),
             MenuItem::action("Jobs…", OpenJobs),
             MenuItem::action("Extract Selection…", ExtractSelection),
             MenuItem::separator(),
@@ -113,6 +115,7 @@ impl Desktop {
                 .on_action(cx.listener(|this, _: &OpenS3, w, cx| {
                     this.open_s3_panel(w, cx);
                 }))
+                .on_action(cx.listener(|this, _: &SetupAws, w, cx| this.open_setup(w, cx)))
                 .on_action(cx.listener(|this, _: &NewArchive, w, cx| this.new_archive(w, cx)))
                 .on_action(cx.listener(|this, _: &UploadArchive, w, cx| this.upload_archive(w, cx)))
                 .on_action(cx.listener(|this, _: &OpenJobs, window, cx| this.open_jobs(window, cx)))

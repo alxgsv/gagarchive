@@ -124,7 +124,13 @@ and browsing an archive and detached index through the loopback fixture.
 The S3 folder tests check page navigation, cancellation, literal Unicode
 keys and HEAD-only restore review. Saved location tests use a private test
 directory and check persistence across windows, stale writes, removal and
-invalidation of transfer estimates. S3 job tests use the loopback upload fixture from
+invalidation of transfer estimates. The [AWS setup wizard](desktop/src/setup.rs)
+tests use loopback STS and S3 to check read-only inspection, exact confirmation,
+a changed identity, concurrent creation, cancellation and a lost response.
+Run `cargo test --frozen --manifest-path desktop/Cargo.toml aws_setup`
+from the repository root.
+
+S3 job tests use the loopback upload fixture from
 [`tests/support/upload.rs`](tests/support/upload.rs) to list `upload` and
 `s3-pack` jobs together with local packing jobs, check confirmed and
 estimated byte display, pause, resume and cancel through `UploadJobs`, and

@@ -6,6 +6,7 @@ mod macos;
 mod menu;
 mod restore;
 mod s3_browser;
+mod setup;
 #[cfg(test)]
 mod test_support;
 mod view;
@@ -121,6 +122,7 @@ impl S3Estimate {
 }
 
 struct S3Open {
+    setup: Option<setup::Wizard>,
     folder: Option<Arc<s3_browser::Folder>>,
     cursor: Option<usize>,
     scroll: ScrollHandle,
@@ -535,6 +537,7 @@ struct Desktop {
     restores: restore::Restores,
     restored_ids: Vec<usize>,
     index_aws: Option<AwsOptions>,
+    setup_confirmation: Entity<InputState>,
     s3_version: Entity<InputState>,
     locations: locations::Locations,
     previous_folder: Option<Arc<s3_browser::Folder>>,
@@ -593,6 +596,10 @@ impl Desktop {
             })
             .detach();
         }
+        let setup_confirmation =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Exact bucket name"));
+        cx.subscribe(&setup_confirmation, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let s3_version =
             cx.new(|cx| InputState::new(window, cx).placeholder("Object version ID (optional)"));
         let s3_uri = cx.new(|cx| {
@@ -624,6 +631,7 @@ impl Desktop {
             restores: restore::Restores::new(),
             restored_ids: Vec::new(),
             index_aws: None,
+            setup_confirmation,
             s3_version,
             locations: locations::Locations::new(window, cx),
             previous_folder: None,
@@ -931,6 +939,7 @@ impl Desktop {
             return;
         }
         self.s3_open = Some(S3Open {
+            setup: None,
             folder: None,
             cursor: None,
             scroll: ScrollHandle::default(),
@@ -2523,6 +2532,30 @@ impl Desktop {
             match key.key.as_str() {
                 "escape" => self.close_locations(window, cx),
                 "enter" if dialog.saving.is_some() => self.change_location(None, window, cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(step) = self.s3_open.as_ref().and_then(|panel| panel.setup.as_ref()) {
+            let fields = [&self.s3_uri, &self.s3_profile, &self.s3_region];
+            if key.modifiers.modified()
+                || fields.iter().any(|field| field.read(cx).is_composing())
+                || self.setup_confirmation.read(cx).is_composing()
+            {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" => self.back_from_setup(window, cx),
+                "enter"
+                    if matches!(step, setup::Wizard::Form(_))
+                        && fields
+                            .iter()
+                            .any(|field| field.read(cx).focus_handle(cx).is_focused(window)) =>
+                {
+                    self.inspect_setup(window, cx);
+                }
                 _ => return,
             }
             window.prevent_default();

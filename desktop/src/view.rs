@@ -1,5 +1,6 @@
 mod locations;
 mod restore;
+mod setup;
 use super::{
     Busy, Compression, CreateOptions, Desktop, JobAction, JobsView, Pairing, Request, Row,
 };
@@ -817,6 +818,9 @@ impl Desktop {
         let Some(panel) = &self.s3_open else {
             return div().into_any_element();
         };
+        if let Some(step) = &panel.setup {
+            return self.setup_panel(step, panel.error.as_deref(), max_height, cx);
+        }
         if let Some(folder) = &panel.folder {
             return self.folder_panel(folder, max_height, cx);
         }
@@ -980,6 +984,10 @@ impl Desktop {
                         h_flex()
                             .justify_end()
                             .gap_2()
+                            .when(!panel.restore_index, |row| row
+                                .child(Button::new("s3-setup").small().ghost().label("Set Up AWS…")
+                                    .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))))
+                                .child(div().flex_1()))
                             .child(
                                 Button::new("s3-cancel")
                                     .small()
@@ -2112,7 +2120,15 @@ impl Render for Desktop {
             } else {
                 "entries"
             };
-            let stats = if show_bytes {
+            let stats = if let Some(step) = self.s3_open.as_ref().and_then(|p| p.setup.as_ref()) {
+                match step {
+                    crate::setup::Wizard::Form(_) => "Checking access only. No changes to AWS.",
+                    crate::setup::Wizard::Review(_) => {
+                        "Cancelling cannot undo a request already sent to S3."
+                    }
+                }
+                .to_owned()
+            } else if show_bytes {
                 format!(
                     "{} {noun} · {} read · {} written",
                     progress.completed_entries,

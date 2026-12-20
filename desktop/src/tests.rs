@@ -3787,3 +3787,325 @@ fn editing_a_saved_name_invalidates_overwrite_confirmation(cx: &mut TestAppConte
     click_s3(&ui, cx, "location-save");
     assert_eq!(fs::read(&file).unwrap(), original);
 }
+
+fn start_aws_setup(
+    ui: &Fixture,
+    cx: &mut TestAppContext,
+    origin: &crate::test_support::fixture::Server,
+    bucket: &str,
+    region: &'static str,
+) {
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, _| {
+            install_s3_client(view, crate::test_support::setup_client(origin, region));
+        });
+        w.press("cmd-shift-o", cx);
+        w.input(&format!("s3://{bucket}/archives/"), cx);
+        let profile = ui.view.read(cx).s3_profile.clone();
+        profile.update(cx, |input, cx| input.set_value("backup", w, cx));
+    });
+    click_s3(ui, cx, "s3-setup");
+}
+
+#[gpui_kit::test]
+fn aws_setup_checks_then_saves_and_browses_without_writes(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("locations.json");
+    let ui = Fixture::new_sized(cx, 680., 480.);
+    start_aws_setup(&ui, cx, &origin, "setup-existing", "eu-west-1");
+    assert!(origin.trace().is_empty());
+    click_s3(&ui, cx, "setup-check");
+    ui.update(cx, |w, cx| {
+        ui.view
+            .update(cx, |view, _| view.locations.file = Some(file.clone()));
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        let Some(super::setup::Wizard::Review(review)) = &panel.setup else {
+            panic!("{:?}", panel.error)
+        };
+        assert!(review.pending.is_none());
+        assert_eq!(review.location.identity.account, "123456789012");
+        assert_eq!(review.permissions, ["s3:ListBucket"]);
+        assert_eq!(review.address.region.as_deref(), Some("eu-west-1"));
+        assert!(w.find_all_by_label("Create Bucket").is_empty());
+    });
+    assert!(!file.exists());
+    click_s3(&ui, cx, "setup-save");
+    ui.update(cx, |w, cx| w.input("Daily", cx));
+    click_s3(&ui, cx, "location-save");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        saved.contains("eu-west-1")
+            && saved.contains("backup")
+            && saved.contains("s3://setup-existing/archives/")
+    );
+    assert!(!saved.contains("123456789012") && !saved.contains("fixtureOnlySecret"));
+    click_s3(&ui, cx, "setup-browse");
+    ui.update(cx, |_, cx| {
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        assert!(panel.setup.is_none());
+        assert_eq!(
+            panel.folder.as_ref().unwrap().page.objects[0].key,
+            "archives/photos.ggi"
+        );
+    });
+    let trace = origin.trace();
+    assert_eq!(
+        trace.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+        ["POST", "GET", "HEAD", "GET"]
+    );
+}
+
+#[gpui_kit::test]
+fn aws_setup_requires_a_fresh_exact_confirmation_and_creates_once(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    start_aws_setup(&ui, cx, &origin, "setup-new", "eu-west-1");
+    click_s3(&ui, cx, "setup-check");
+    ui.update(cx, |_, cx| {
+        assert!(
+            ui.view
+                .read(cx)
+                .s3_open
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("not found")
+        );
+    });
+    click_s3(&ui, cx, "setup-new");
+    click_s3(&ui, cx, "setup-check");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        let Some(super::setup::Wizard::Review(review)) = &panel.setup else {
+            panic!("{:?}", panel.error)
+        };
+        assert!(review.pending.is_some());
+        assert!(review.permissions.contains(&"s3:CreateBucket"));
+        w.input("setup-new ", cx);
+        w.press("enter", cx);
+        ui.view.update(cx, |view, cx| view.create_bucket(w, cx));
+        assert!(ui.view.read(cx).busy.is_none());
+    });
+    click_s3(&ui, cx, "setup-back");
+    click_s3(&ui, cx, "setup-check");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(
+            ui.view
+                .read(cx)
+                .setup_confirmation
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        w.input("setup-new", cx);
+        w.press("enter", cx);
+        assert!(ui.view.read(cx).busy.is_none());
+        // Tab past Back and Cancel to Create Bucket. Enter must not send a write.
+        for _ in 0..3 {
+            w.focus_next(cx);
+        }
+        w.press("enter", cx);
+        assert!(ui.view.read(cx).busy.is_none());
+        // Applying must retain the reviewed SDK client.
+        ui.view.update(cx, |view, _| {
+            view.s3_client_factory = Some(Arc::new(|_| panic!("rebuilt reviewed client")))
+        });
+    });
+    let before = origin.trace().len();
+    assert!(origin.trace().iter().all(|r| r.method != "PUT"));
+    click_s3(&ui, cx, "setup-create");
+    ui.update(cx, |w, cx| {
+        let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+        let Some(super::setup::Wizard::Review(review)) = &panel.setup else {
+            panic!("{:?}", panel.error)
+        };
+        assert!(review.pending.is_none());
+        ui.view.update(cx, |view, cx| view.create_bucket(w, cx));
+    });
+    let trace = origin.trace();
+    assert_eq!(
+        trace[before..]
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["POST", "GET", "PUT"]
+    );
+}
+
+#[gpui_kit::test]
+fn aws_setup_rejects_stale_identity_and_does_not_retry_lost_creation(cx: &mut TestAppContext) {
+    for bucket in [
+        "setup-changed-role",
+        "setup-race",
+        "setup-region-race",
+        "setup-lost",
+    ] {
+        let origin = crate::test_support::fixture::Server::start();
+        let ui = Fixture::new(cx);
+        start_aws_setup(&ui, cx, &origin, bucket, "eu-west-1");
+        click_s3(&ui, cx, "setup-new");
+        click_s3(&ui, cx, "setup-check");
+        ui.update(cx, |w, cx| {
+            w.render_frame(cx);
+            w.input(bucket, cx);
+        });
+        click_s3(&ui, cx, "setup-create");
+        ui.update(cx, |w, cx| {
+            let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+            assert!(matches!(
+                panel.setup,
+                Some(super::setup::Wizard::Form(
+                    gaga_app::s3::SetupAction::UseExisting
+                ))
+            ));
+            let error = panel.error.as_ref().unwrap();
+            match bucket {
+                "setup-lost" => assert!(error.contains("Could not confirm"), "{error}"),
+                "setup-region-race" => {
+                    assert!(
+                        error.contains("Could not confirm")
+                            && error.contains("Check your AWS region"),
+                        "{error}"
+                    );
+                    assert!(!error.contains("Unavailable"), "{error}");
+                }
+                _ => assert!(error.contains("changed"), "{error}"),
+            }
+            ui.view.update(cx, |view, cx| view.create_bucket(w, cx));
+        });
+        assert_eq!(
+            origin.trace().iter().filter(|r| r.method == "PUT").count(),
+            usize::from(bucket == "setup-lost")
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn aws_setup_refuses_unsafe_plans_and_allows_cancellation(cx: &mut TestAppContext) {
+    for (bucket, region, expected) in [
+        ("setup-forbidden", "eu-west-1", "denied"),
+        ("setup-ambiguous", "eu-west-1", "unavailable"),
+        ("setup-wrong-region", "eu-west-1", "region"),
+        ("setup-new", "us-east-1", "manually"),
+        ("setup-reserved-an", "eu-west-1", "reserved"),
+    ] {
+        let origin = crate::test_support::fixture::Server::start();
+        let ui = Fixture::new(cx);
+        start_aws_setup(&ui, cx, &origin, bucket, region);
+        click_s3(&ui, cx, "setup-new");
+        click_s3(&ui, cx, "setup-check");
+        ui.update(cx, |_, cx| {
+            let panel = ui.view.read(cx).s3_open.as_ref().unwrap();
+            let error = panel.error.as_ref().unwrap();
+            assert!(error.contains(expected), "{bucket}: {error}");
+            assert!(matches!(panel.setup, Some(super::setup::Wizard::Form(_))));
+        });
+        assert!(origin.trace().iter().all(|r| r.method != "PUT"));
+    }
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    start_aws_setup(&ui, cx, &origin, "setup-existing", "eu-west-1");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        w.click("setup-check", cx);
+        w.press("escape", cx);
+    });
+    ui.update(cx, |_, cx| {
+        assert!(
+            ui.view
+                .read(cx)
+                .s3_open
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("cancelled")
+        );
+    });
+    assert!(origin.trace().is_empty());
+}
+
+#[gpui_kit::test]
+fn aws_setup_checks_only_valid_bucket_prefixes(cx: &mut TestAppContext) {
+    let ui = Fixture::new(cx);
+    ui.update(cx, |w, cx| {
+        ui.view.update(cx, |view, cx| {
+            view.s3_client_factory = Some(Arc::new(|_| panic!("invalid input reached AWS")));
+            view.open_setup(w, cx);
+        });
+    });
+    for uri in [
+        "",
+        "https://photos/",
+        "s3://photos/file.ggi",
+        "s3://photos/file.gga",
+        "s3://photos/.gaga/jobs/",
+        "s3://photos/album",
+    ] {
+        ui.update(cx, |w, cx| {
+            let field = ui.view.read(cx).s3_uri.clone();
+            field.update(cx, |input, cx| input.set_value(uri, w, cx));
+            w.press("enter", cx);
+        });
+        ui.update(cx, |_, cx| {
+            let view = ui.view.read(cx);
+            assert!(view.busy.is_none());
+            let error = view.s3_open.as_ref().unwrap().error.as_deref().unwrap();
+            assert!(
+                !error.contains(".gga") && !error.contains(".ggi"),
+                "{uri}: {error}"
+            );
+            assert!(
+                error.contains("bucket") || error.contains("folder"),
+                "{uri}: {error}"
+            );
+        });
+    }
+    ui.update(cx, |w, cx| {
+        w.press("escape", cx);
+        assert!(ui.view.read(cx).s3_open.as_ref().unwrap().setup.is_none());
+        w.press("escape", cx);
+        assert!(ui.view.read(cx).s3_open.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn aws_setup_enter_activates_focused_buttons_without_submitting_the_form(cx: &mut TestAppContext) {
+    let origin = crate::test_support::fixture::Server::start();
+    let ui = Fixture::new(cx);
+    start_aws_setup(&ui, cx, &origin, "setup-existing", "eu-west-1");
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        // New bucket is immediately before the URI field in the tab order.
+        w.focus_prev(cx);
+        w.press("enter", cx);
+        let view = ui.view.read(cx);
+        assert!(view.busy.is_none());
+        assert!(matches!(
+            view.s3_open.as_ref().unwrap().setup,
+            Some(super::setup::Wizard::Form(
+                gaga_app::s3::SetupAction::CreateBucket
+            ))
+        ));
+    });
+    assert!(origin.trace().is_empty());
+    click_s3(&ui, cx, "setup-existing");
+    ui.update(cx, |w, cx| w.press("enter", cx));
+    ui.update(cx, |w, cx| {
+        w.render_frame(cx);
+        // Browse is the last tab stop on the read-only result screen.
+        w.focus_prev(cx);
+        w.press("enter", cx);
+    });
+    ui.update(cx, |_, cx| {
+        assert!(ui.view.read(cx).s3_open.as_ref().unwrap().folder.is_some());
+    });
+    assert!(origin.trace().iter().all(|r| r.method != "PUT"));
+}

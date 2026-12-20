@@ -87,7 +87,7 @@ impl Server {
                     }
                     (parts[0].to_owned(), parts[2].to_owned())
                 };
-                if path.starts_with("/setup-") {
+                if path.starts_with("/setup-") && !path.contains("delimiter=") {
                     if method == "PUT" {
                         assert!(!headers.contains_key("x-amz-acl"));
                         let xml = std::str::from_utf8(&body).unwrap();
@@ -169,6 +169,10 @@ fn respond(
     };
     let path = request.path.split('?').next().unwrap();
     if path.starts_with("/setup-") {
+        if request.path.contains("delimiter=") {
+            return reply(200, "Content-Type: application/xml\r\n",
+                b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>archives/photos.ggi</Key><Size>301</Size></Contents></ListBucketResult>");
+        }
         let bucket = path.trim_matches('/');
         return match request.method.as_str() {
             "GET" => {
@@ -191,13 +195,13 @@ fn respond(
                     ),
                     _ => {
                         setup.change_role = bucket == "setup-changed-role";
-                        setup.created = bucket == "setup-race";
+                        setup.created = matches!(bucket, "setup-race" | "setup-region-race");
                         reply(404, "", b"<Error><Code>NoSuchBucket</Code></Error>")
                     }
                 }
             }
             "HEAD" => {
-                let region = if bucket == "setup-wrong-region" {
+                let region = if matches!(bucket, "setup-wrong-region" | "setup-region-race") {
                     "eu-north-1"
                 } else {
                     &request.region

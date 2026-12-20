@@ -5,6 +5,7 @@ use super::{ArchiveClass, Identity, S3Client, S3Uri, run, sdk_error};
 use crate::remote::unavailable;
 use crate::{CancellationToken, Error, ErrorKind, Result};
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
+use std::borrow::Cow;
 
 /// An immutable view of the inspected destination. The storage classes
 /// describe the client's upload defaults, not a bucket lifecycle rule.
@@ -26,7 +27,7 @@ pub enum SetupAction {
 
 /// Bound to the client that made the observations. Planning performs no I/O.
 pub struct SetupInspection<'a> {
-    client: &'a S3Client,
+    client: Cow<'a, S3Client>,
     location: SetupLocation,
 }
 
@@ -133,7 +134,7 @@ impl S3Client {
         }
         token.check()?;
         Ok(SetupInspection {
-            client: self,
+            client: Cow::Borrowed(self),
             location: SetupLocation {
                 prefix: prefix.clone(),
                 identity,
@@ -199,6 +200,18 @@ fn bucket_exists() -> Error {
 }
 
 impl SetupPlan<'_> {
+    /// Keep a reviewed plan across UI events without losing the original
+    /// SDK client, credential provider, or the identity checked by apply.
+    pub fn into_owned(self) -> SetupPlan<'static> {
+        SetupPlan {
+            inspection: SetupInspection {
+                client: Cow::Owned(self.inspection.client.into_owned()),
+                location: self.inspection.location,
+            },
+            action: self.action,
+        }
+    }
+
     pub fn location(&self) -> &SetupLocation {
         self.inspection.location()
     }
@@ -223,7 +236,7 @@ impl SetupPlan<'_> {
         if self.action == SetupAction::UseExisting {
             return Ok(());
         }
-        let client = self.inspection.client;
+        let client = &self.inspection.client;
         let location = self.location();
         let current = client.inspect_setup(&location.prefix, token)?;
         if current.location() != location {

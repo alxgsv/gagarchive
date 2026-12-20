@@ -85,6 +85,32 @@ classes and **Resumable** option apply. Existing objects are never
 overwritten. After upload, the app opens the Standard archive or the index
 for Deep Archive.
 
+## Set up AWS
+
+Choose **File → Set Up AWS…** or **Open S3… → Set Up AWS…**. Use an
+[existing AWS sign-in or workload role](../docs/aws-setup.md). The wizard
+uses the native SDK and never asks for keys. It does not edit AWS profiles,
+IAM policies or lifecycle rules.
+
+1. Enter a bucket in your own account, such as `s3://my-archive`, or a
+   folder ending in `/`, such as `s3://my-archive/photos/`. You can also
+   choose **Saved Locations…**. Specify a profile and region or leave them
+   blank to use the AWS defaults.
+2. For **Existing bucket**, choose **Check Access**. This read-only check
+   shows your AWS account, caller ARN, region, prefix, required permissions
+   and default storage classes. It checks listing access. Upload, restore,
+   bucket privacy and lifecycle rules need separate checks.
+3. To create a bucket, select **New bucket → Review Plan**. Review the
+   caller and destination, type the exact bucket name, then click **Create
+   Bucket**. The app rechecks the identity and destination before sending
+   one creation request. In `us-east-1`, [create the bucket manually](../docs/aws-setup.md#2-choose-a-private-bucket)
+   and use **Existing bucket**. If the response is lost, check the existing
+   bucket before trying again.
+4. Choose **Save Location…** to keep a local shortcut with the resolved
+   region, or **Browse** to list the folder. If you created the bucket
+   with a provisioning profile, check it again with your daily profile
+   before saving or uploading.
+
 ## Browse S3 and save locations
 
 Choose **Open S3…** (⇧⌘O), enter a bucket such as `s3://my-archive` or a

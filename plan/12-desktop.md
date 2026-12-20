@@ -46,6 +46,10 @@ return later to browse or recover a file without using the terminal.
   indexes. Detached S3 indexes remain browsing-only, and extraction uses
   checked Application API pairing that rechecks identity before writing.
   Opening S3 locations never requests restoration.
+- [x] Guide [AWS setup](../desktop/src/setup.rs) with the same inspection,
+  plan and application calls as `gaga init`. Check an existing prefix or
+  show an explicit creation plan, require exact bucket name confirmation
+  and recheck the identity before writing. Offer to save or browse the result.
 - [x] [Browse S3 folders](../desktop/src/s3_browser.rs) one page at a time
   using a bucket or prefix. Show archive and index sizes and storage classes,
   open a listed object and review a restore without requesting retrieval.
@@ -88,9 +92,8 @@ deferred until after the first release.
 
 ## Remaining work
 
-- [ ] Subscribe to typed S3 job events. Map S3 user actions to the same
-  pause, resume, cancel, setup, and restore methods used by headless callers.
-  Keep retries, safe extraction, and SQLite access in the libraries.
+- [ ] Subscribe to typed S3 job events instead of polling. Keep retries,
+  safe extraction and SQLite access in the libraries.
 - [ ] Show persisted retry/error state for S3 jobs when the library exposes
   it, separate from transient action errors.
 - [ ] Preview available file contents and support the shared glob selection

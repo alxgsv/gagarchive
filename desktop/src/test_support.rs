@@ -49,3 +49,16 @@ pub fn client(origin: &fixture::Server) -> S3Client {
 pub fn upload_client(origin: &upload_fixture::Server) -> S3Client {
     client_at(origin.url(), "us-west-2")
 }
+
+pub fn setup_client(origin: &fixture::Server, region: &'static str) -> S3Client {
+    let config = aws_config::SdkConfig::builder()
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .endpoint_url(origin.url())
+        .region(aws_config::Region::new(region))
+        .credentials_provider(
+            aws_credential_types::provider::SharedCredentialsProvider::new(TestRole),
+        )
+        .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(1))
+        .build();
+    S3Client::from_config(&config).unwrap()
+}
