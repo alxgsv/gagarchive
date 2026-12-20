@@ -259,7 +259,7 @@ await verify("photos.gga", {
 ```
 
 A `Selection` works the same for listing and extraction and follows the
-[CLI pattern rules](../README.md#selecting-entries). Use
+[CLI pattern rules](../docs/cli.md#selecting-entries). Use
 `Selection.literal(paths)` for names that contain glob characters.
 `Source.http(url)` reads an archive over HTTP(S) in native code.
 
@@ -281,7 +281,7 @@ await job.resume();
 After an interruption, even in another process, continue with
 `(await jobs.get(id)).resume()`. Keep the jobs directory outside the input.
 `pause()` asks a running worker to stop, `cancel()` discards an idle job, and
-`status()` shows its [phase](../README.md#resumable-job-states). Aborting the
+`status()` shows its [phase](../docs/cli.md#resumable-job-states). Aborting the
 signal of `resume()` or dropping a handle leaves the job resumable. The CLI can
 use the same directory through `--jobs-dir`.
 
@@ -313,7 +313,7 @@ are not sent again. `createUpload` sends an existing archive, and
 `client.pack` prepares a one-shot transfer with a plan to review first.
 
 Archives use Deep Archive by default, where reads need a
-[restore](../README.md#find-and-restore-a-file). Restores belong to an archive
+[restore](../docs/s3.md#find-and-restore-a-file). Restores belong to an archive
 and its version. They depend on neither a selection nor a local job.
 
 ```ts

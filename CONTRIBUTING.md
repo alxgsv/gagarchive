@@ -36,7 +36,7 @@ tests before connecting an operation to a CLI command or UI.
   cancellation. The [public API tests](crates/gaga-app/tests/public_api.rs)
   exercise both libraries from an external caller. Error sources may contain
   sensitive details. Keep them out of logs and user-visible diagnostics.
-- [gaga-cli](crates/gaga-cli/src/main.rs) builds the [local CLI](README.md#local-cli).
+- [gaga-cli](crates/gaga-cli/src/main.rs) builds the [local CLI](docs/cli.md#local-cli).
   Run `cargo run --frozen -p gaga-cli -- --help` to see the commands.
 
 ## Local workflow tests
@@ -95,7 +95,7 @@ extraction. S3 browser tests use the shared loopback fixture from
 They pin and browse explicit S3 archives and detached indexes, reject changed
 objects after pinning, keep detached indexes browsing-only, and check that
 extraction rechecks identity and pairing without sending a restore request. For a manual check, follow the
-[desktop walkthrough](README.md#desktop-preview).
+[desktop walkthrough](desktop/README.md#desktop-preview).
 Filter for `Фото/🪿` in both fixtures. The detached index should allow
 browsing only. Extract from the archive into a fresh directory, then repeat
 and check that the original file remains intact. Check several entries with
@@ -216,6 +216,7 @@ bytes and verify the complete archive. See the [streaming measurements](plan/03-
 
 Change the generator before updating vectors. Run it without `--check`
 to regenerate the files and review the manifest and binary changes together.
+The generator uses only the Python standard library.
 
 ## Python bindings
 

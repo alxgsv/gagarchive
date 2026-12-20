@@ -39,7 +39,7 @@ on a personal computer and unattended on an AWS workload.
 
 ## Implementation and checks
 
-The [S3 API](../crates/gaga-app/src/s3/mod.rs) and [CLI](../README.md#reading-from-amazon-s3)
+The [S3 API](../crates/gaga-app/src/s3/mod.rs) and [CLI](../docs/s3.md#reading-from-amazon-s3)
 share the range planner from step 05. The client uses the SDK for signing,
 credential caching and refresh. Both `whoami` and
 [`init`](11-onboarding.md) request the caller's ARN.

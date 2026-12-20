@@ -14,7 +14,7 @@ gaga cancel <job-id>
 ## First increment — existing local archives to S3
 
 The experimental [job API](../crates/gaga-app/src/s3/jobs.rs) and
-[CLI](../README.md#resume-an-existing-archive-upload) support
+[CLI](../docs/s3.md#resume-an-existing-archive-upload) support
 `gaga upload --resumable`.
 
 - [x] Create a durable job after verifying the local archive. Save its
@@ -33,7 +33,7 @@ The experimental [job API](../crates/gaga-app/src/s3/jobs.rs) and
 ## Second increment — local packing
 
 The [local job API](../crates/gaga-app/src/pack/jobs.rs) and
-[CLI](../README.md#resume-local-packing) support `gaga pack --resumable`
+[CLI](../docs/cli.md#resume-local-packing) support `gaga pack --resumable`
 with a local output path, including builds without AWS support.
 
 - [x] Freeze the inventory and keep the archive UUID, encoder settings,
@@ -49,7 +49,7 @@ with a local output path, including builds without AWS support.
 ## Third increment — direct packing to S3
 
 The [direct worker](../crates/gaga-app/src/s3/jobs/worker/direct.rs) and
-[CLI](../README.md#resume-direct-packing-to-s3) support
+[CLI](../docs/s3.md#resume-direct-packing-to-s3) support
 `gaga pack --resumable -o s3://bucket/key.gga`.
 
 - [x] Share frozen inventory traversal and index rebuilding between local
@@ -67,7 +67,7 @@ The [direct worker](../crates/gaga-app/src/s3/jobs/worker/direct.rs) and
 ## Fourth increment — index recovery without a local journal
 
 The [recovery API](../crates/gaga-app/src/s3/recovery.rs) and
-[CLI](../README.md#recover-an-index-without-a-local-journal) repair a
+[CLI](../docs/s3.md#recover-an-index-without-a-local-journal) repair a
 missing sibling after archive completion from a trusted staging URI.
 
 - [x] Pin the staging object, validate the detached index and match archive
@@ -97,7 +97,7 @@ missing sibling after archive completion from a trusted staging URI.
 - [x] Expose job creation, listing, status, progress subscription, pause,
   resume, and cancellation from `gaga-app`. Use durable job IDs so another
   process can reopen a job after the originating client exits.
-- [x] Define [job states and repeated requests](../README.md#resumable-job-states)
+- [x] Define [job states and repeated requests](../docs/cli.md#resumable-job-states)
   for both backends in the [job API](../crates/gaga-app/src/job.rs).
   Distinguish dropping a listener, pausing work, and discarding a job.
   Expose a stable error for an operation that cannot be resumed.

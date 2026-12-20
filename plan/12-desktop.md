@@ -69,7 +69,7 @@ return later to browse or recover a file without using the terminal.
   Preserve multiple selections from a local or S3 index and verify archive
   identity and root digest before offering literal extraction.
 
-See the [walkthrough](../README.md#desktop-preview) and
+See the [walkthrough](../desktop/README.md#desktop-preview) and
 [checks](../CONTRIBUTING.md#desktop-preview). The current preview keeps
 the bounded listing in native memory. Extend it to larger archives without
 requiring a persistent catalog. The [optional catalog](10-catalog.md) remains

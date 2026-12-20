@@ -281,7 +281,7 @@ Keep the daily access policy unchanged.
   Run `gaga jobs --json`, renew access if needed and run
   `gaga_backup resume JOB_ID` with the reported ID. If the journal is
   lost after archive publication, list `gaga_backup objects "s3://$bucket/.gaga/jobs/"`
-  and follow [staged index recovery](../README.md#recover-an-index-without-a-local-journal).
+  and follow [staged index recovery](s3.md#recover-an-index-without-a-local-journal).
 - **Incomplete parts.** Parts incur storage charges until completion or
   abort. Set any [lifecycle abort rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
   longer than the largest expected upload plus downtime. Days count from

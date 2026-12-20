@@ -1,0 +1,118 @@
+# Desktop preview
+
+The [desktop app](../desktop) is a native Rust client built with
+[GPUI](https://github.com/zed-industries/gpui) and
+[GPUI Kit](https://github.com/longbridge/gpui-kit). It calls the Application
+API directly. On macOS with Xcode and Rust 1.100 or newer, run it from
+the repository root.
+
+```sh
+cargo run --locked --manifest-path desktop/Cargo.toml
+```
+
+This preview keeps one listing in memory, up to 100,000 entries and
+16 MiB of UTF-8 path names. Use the [CLI](../docs/cli.md) for larger listings,
+globs, uploading existing local archives to S3 and direct S3 packing options
+outside the app.
+
+## Browse and extract
+
+Drop a local file into the window or press **⌘O**. Try
+[unicode.ggi](../tests/vectors/unicode.ggi) to browse an index offline.
+Open [unicode.gga](../tests/vectors/unicode.gga) to check the sibling and
+extract files. The window distinguishes an embedded index, a matched
+pair and a standalone index. Matching checks the archive identity and
+footer. File contents are verified during extraction.
+
+Local browsing needs no catalog, CLI installation or AWS credentials.
+Extraction preserves relative paths and refuses to overwrite existing
+files. After cancellation or failure, previously extracted files remain.
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| **⌘O** / **⇧⌘O** | Open a local file / an S3 location |
+| **⌘N** / **⌘J** | Create an archive / show jobs |
+| **⌘F**, then **↓** or **Enter** | Filter by a substring of the full path, then focus the results |
+| Arrow keys, **Page Up** / **Page Down** | Select a file or directory, change pages |
+| **Space**, **Shift+↑/↓** | Check an entry, extend a range |
+| **⌘-click** / **Ctrl-click** | Toggle one row |
+| **⌘A** / **Ctrl+A** | Select the current page |
+| **⌘I** | Show or hide the inspector, which totals multiple selected entries |
+| **Enter** in the list, **⇧⌘E** | Choose a destination and extract, even with the inspector hidden |
+| **Esc** | Clear a selection in the list, or cancel an operation |
+
+The filter is literal, so `[a]*` matches just those characters.
+
+## Create an archive
+
+Use **⌘N** or **New Archive…** to archive a folder or file. Choose the
+source, review compression (**Auto**, **Store** or **Zstandard**), the
+optional external `.ggi` index and **Resumable**, then choose a destination;
+the app adds the `.gga` extension when it is missing, shows live entry and
+byte progress, and opens the result when it finishes. Resumable creation
+writes checkpoints to the shared job store, so pausing keeps the job in
+**Jobs**. Dropping a folder also starts this flow.
+
+To write straight to S3, switch **Destination** in the creation panel to
+**S3 archive**. Enter an explicit `s3://bucket/key.gga` destination, optional
+AWS profile and region, and an archive storage class (**Deep Archive** by
+default or **Standard**). The sibling `.ggi` index is always published in Standard storage.
+
+Choose **Review Estimate** to inspect both destinations, storage classes,
+upper-bound archive and index sizes, part size, local scratch space and
+staging prefix before starting; no S3 requests are sent while estimating.
+**Start S3 Creation** streams the archive directly to S3, or creates a
+resumable `UploadJobs` job in the shared **Jobs** panel when **Resumable**
+is on. Standard archives open in the browser. Deep Archive creations open
+their `.ggi` index for browsing and selection. Credentials stay in the native AWS
+provider.
+
+## Open an S3 location
+
+Use **⇧⌘O**, **Open S3…** or **File > Open S3 Location…** to open an
+explicit `s3://bucket/key.gga` archive or `s3://bucket/key.ggi` detached
+index. Optionally specify the object's version ID. Leave the AWS profile
+and region blank to use
+`AWS_PROFILE`, `AWS_REGION`, the shared AWS profile and the SDK provider
+chain. Credentials stay in the native AWS SDK provider and are never stored
+in the app or its settings. The app pins the selected S3 object version,
+filters its paths like a local archive, and uses checked extraction that
+rechecks identity and pairing. Opening an S3 location never requests a restore.
+
+## Restore from Deep Archive
+
+To recover files from **Deep Archive**, open a local or S3 `.ggi`, select
+files or folders, then choose **Restore…** below the list. For a local
+index, enter the matching S3 archive URI. For an S3 index, the app suggests
+the sibling `.gga`. Use **Edit Location…** to specify an archive version
+or switch to a profile with restore access. Without an index, enter the
+`.gga` URI in **Open S3…** and choose **Restore…**.
+
+Review the status, whole archive size and selection size. Choose **Bulk**
+or **Standard** and how many days to keep the temporary copy. Only
+**Request Restore** sends a restore request. AWS may charge for retrieving
+the **whole archive** and storing the temporary copy. The selection controls
+what you download once the archive is available.
+
+Use **Refresh Status** to check progress. The app saves a private bookmark
+under `~/.local/state/gaga/restores` before submitting a request and checks
+S3 on launch. Bookmarks hold the URI, version, object identity, profile and
+region references, and index identity and row numbers for a selection.
+After reopening, choose **View Restores… → Check → Open Archive**. The app
+checks the embedded index against your original selection. Extract the
+selected files normally or choose **Show All Files**. **Forget** removes
+the local bookmark. S3 manages the restore and temporary copy independently
+of the **Jobs** panel.
+
+## Jobs
+
+Use **⌘J** or **Jobs…** to inspect local resumable packing jobs and S3
+`upload` / `s3-pack` jobs from the shared CLI and desktop job store. The
+panel lists each job's kind, phase, running/idle/paused state, confirmed
+bytes and exact or estimated archive size. Pause running jobs, or resume or
+cancel idle jobs. S3 resume and cancel use the native AWS SDK with the
+job's saved profile and region hints; credentials stay in the native
+provider. Ownership conflicts and missing multipart uploads report
+actionable errors.

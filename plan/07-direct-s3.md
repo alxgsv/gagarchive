@@ -63,4 +63,4 @@ and the SQLite inventory consume additional disk space.
 The [library](../crates/gaga-app/tests/upload.rs) and
 [CLI](../crates/gaga-cli/tests/upload.rs) use a loopback S3 endpoint.
 An opt-in [cloud test](../CONTRIBUTING.md#s3-workflow-tests) remains
-unverified against real AWS. See the [usage and limitations](../README.md#storing-archives-in-amazon-s3).
+unverified against real AWS. See the [usage and limitations](../docs/s3.md#storing-archives-in-amazon-s3).

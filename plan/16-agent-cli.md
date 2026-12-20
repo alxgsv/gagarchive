@@ -14,7 +14,7 @@ sessions without parsing human-readable output or waiting for a terminal.
   and side effects. Identify which operations support a read-only preview,
   can write data or can incur retrieval charges.
 - [ ] Version the machine-readable interface and preserve existing
-  [JSON Lines and exit codes](../README.md#local-cli). Document stable
+  [JSON Lines and exit codes](../docs/cli.md#local-cli). Document stable
   error codes, recovery options and how to distinguish partial output
   from success. Keep progress separate from results. Redact credentials
   and signed URLs from diagnostics.

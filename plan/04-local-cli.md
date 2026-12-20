@@ -32,7 +32,7 @@ user can complete a local archive and recovery cycle without cloud setup.
 
 ## CLI client
 
-- [x] Use `clap` in `gaga-cli` to map the [README commands](../README.md#local-cli)
+- [x] Use `clap` in `gaga-cli` to map the [README commands](../docs/cli.md#local-cli)
   and `gaga verify` to public operations. Translate command arguments
   into typed inputs. Keep defaults and path selection rules in `gaga-app`.
 - [x] Keep machine-readable output on stdout and progress on stderr. Map
