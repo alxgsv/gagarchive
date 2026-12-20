@@ -14,19 +14,23 @@ come from local simulation.
 - The source archive includes `gaga-core`, `gaga-app`, the CLI, Cargo.lock,
   the specification and the corresponding test vectors. The two libraries
   ship as path dependencies in one workspace. They are unpublished on crates.io.
-- Desktop and language bindings follow separate release schedules.
+- The `gaga-desktop` disk image holds the [desktop app](https://github.com/alxgsv/gagarchive/blob/v0.1.0/desktop/README.md)
+  preview for Apple Silicon. It needs no CLI. The rest of this guide covers
+  the CLI and libraries.
+- Language bindings follow a separate release schedule.
 
 ## Verify and install
 
-Choose one host directory. Download its two tarballs and `SHA256SUMS` together
-from a trusted source. The manifest detects corruption. It cannot authenticate
-a download if the manifest itself was replaced.
+Download the `gaga-cli` tarball for your host and `SHA256SUMS` together
+from a trusted source. The Linux build needs x86-64 and glibc 2.34 or newer.
+The manifest detects corruption. It cannot authenticate a download if the
+manifest itself was replaced.
 
 ```sh
-shasum -a 256 -c SHA256SUMS  # Linux also has sha256sum -c SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS  # or sha256sum on Linux
 ```
 
-Continue only if both files pass. For an Apple Silicon Mac, unpack and try
+Continue only if every file you downloaded passes. For an Apple Silicon Mac, unpack and try
 the executable before putting it on your PATH. Use the corresponding host
 name for a Linux build. These are native builds. For macOS releases,
 verify the Developer ID signature and check the notarization ticket
@@ -35,10 +39,10 @@ CLI [online](https://developer.apple.com/documentation/security/customizing-the-
 Skip the installation if verification fails. Local previews are for testing.
 
 ```sh
-tar -xzf gaga-0.1.0-aarch64-apple-darwin.tar.gz
-codesign --verify --strict --check-notarization gaga-0.1.0-aarch64-apple-darwin/gaga
+tar -xzf gaga-cli-0.1.0-aarch64-apple-darwin.tar.gz
+codesign --verify --strict --check-notarization gaga-cli-0.1.0-aarch64-apple-darwin/gaga
 mkdir -p "$HOME/.local/bin"
-install -m 755 gaga-0.1.0-aarch64-apple-darwin/gaga "$HOME/.local/bin/gaga-0.1.0"
+install -m 755 gaga-cli-0.1.0-aarch64-apple-darwin/gaga "$HOME/.local/bin/gaga-0.1.0"
 export PATH="$HOME/.local/bin:$PATH"
 gaga-0.1.0 --version
 ```

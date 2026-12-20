@@ -105,9 +105,9 @@ class PackageTests(unittest.TestCase):
         package.main(["--notary-profile", "test"])
         self.assertEqual(self.events[-6:], ["sign", "verify", "gaga", "submit", "log", "ticket"])
         self.assertEqual(self.executable.read_bytes(), b"original")
-        archive = self.dist / f"gaga-1-{HOST}.tar.gz"
+        archive = self.dist / f"gaga-cli-1-{HOST}.tar.gz"
         with tarfile.open(archive) as tar:
-            self.assertEqual(tar.extractfile(f"gaga-1-{HOST}/gaga").read(), SIGNED)
+            self.assertEqual(tar.extractfile(f"gaga-cli-1-{HOST}/gaga").read(), SIGNED)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertIn(checksum, (self.dist / "SHA256SUMS").read_text())
         self.assertEqual(len(list(self.dist.iterdir())), 3)
@@ -185,7 +185,7 @@ class PackageTests(unittest.TestCase):
 
     def test_mac_preview(self):
         package.main([])
-        self.assertTrue((self.target / "preview" / "1" / HOST / f"gaga-1-{HOST}-preview.tar.gz").is_file())
+        self.assertTrue((self.target / "preview" / "1" / HOST / f"gaga-cli-1-{HOST}-preview.tar.gz").is_file())
         self.assertFalse(self.dist.exists())
         self.assertEqual(self.events, ["rustc", "cargo", "gaga"])
 

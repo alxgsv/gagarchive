@@ -221,7 +221,7 @@ def main(argv=None):
         if identity:
             executable = sign_mac(executable, work, identity)
         suffix = "-preview" if preview else ""
-        binary = bundle(work, f"gaga-{version}-{host}{suffix}", {
+        binary = bundle(work, f"gaga-cli-{version}-{host}{suffix}", {
             "gaga": executable, "LICENSE": source / "LICENSE",
             "THIRD-PARTY.txt": work / "THIRD-PARTY.txt", "README.md": source / "README.md",
             **{f"docs/{f.name}": f for f in (source / "docs").iterdir() if f.is_file()},

@@ -98,6 +98,23 @@ See Apple's [code signing](https://developer.apple.com/documentation/xcode/creat
 and [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 guides.
 
+### Package the desktop app
+
+On an Apple Silicon Mac with the Rust version of the
+[desktop preview](#desktop-preview), run its tests, then build the app.
+
+```sh
+python3 release/desktop.py
+python3 release/desktop.py --notary-profile gagarchive
+```
+
+The first command writes a private preview with an ad hoc signature into
+`target/preview/<version>/desktop/`. The second signs and notarizes both
+`Gagarchive.app` and its disk image, staples the tickets and writes into
+`target/dist/`. The [packager](release/desktop.py) collects dependency
+licenses into the app and stops if one is missing. Before publishing, open
+the app from the disk image, browse an archive and extract from it.
+
 ## Library boundaries
 
 Follow the [implementation plan](plan/01-workspace.md). Add public library
