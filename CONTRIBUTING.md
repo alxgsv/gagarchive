@@ -1,6 +1,6 @@
 # Developing Gagarchive
 
-For the libraries and CLI, use Rust 1.91.0 or newer with Cargo, rustfmt
+For the libraries and CLI, use Rust 1.94.1 or newer with Cargo, rustfmt
 and Clippy, plus Python 3.10+
 for the independent [fixture generator](tests/generate_vectors.py).
 A C toolchain builds the bundled Zstandard and SQLite libraries.

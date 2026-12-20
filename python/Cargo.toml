@@ -2,7 +2,7 @@
 name = "gaga-python"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.94.1"
 publish = false
 
 # Keep PyO3 and the Python build out of the Rust workspace.

@@ -16,7 +16,7 @@ list every function and argument.
 
 ## Install from source
 
-The packages are not on PyPI yet. Building needs Rust 1.91+ and a C toolchain.
+The packages are not on PyPI yet. Building needs Rust 1.94.1+ and a C toolchain.
 Run one of these commands from the repository root.
 
 ```sh

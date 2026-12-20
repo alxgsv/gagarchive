@@ -6,7 +6,7 @@
 | [gaga-app](../crates/gaga-app/src/lib.rs) | Application API. Pack, list, verify and extract directories, run resumable jobs, and read over HTTP(S) and S3. |
 
 The crates are not on crates.io yet. Build them from this repository with
-Rust 1.91+ and a C toolchain. In `gaga-app`, HTTP and S3 are optional
+Rust 1.94.1+ and a C toolchain. In `gaga-app`, HTTP and S3 are optional
 features named `http` and `s3`.
 
 ## Writing an archive in Rust

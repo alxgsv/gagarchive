@@ -9,7 +9,7 @@ jobs:
   check:
     runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
-      RUSTUP_TOOLCHAIN: 1.91.0
+      RUSTUP_TOOLCHAIN: 1.94.1
     steps:
       - uses: actions/checkout@v4
       - name: Install baseline compiler and tools
@@ -37,7 +37,7 @@ jobs:
   python:
     runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
-      RUSTUP_TOOLCHAIN: 1.91.0
+      RUSTUP_TOOLCHAIN: 1.94.1
     defaults:
       run:
         working-directory: python
@@ -90,7 +90,7 @@ jobs:
   typescript:
     runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
-      RUSTUP_TOOLCHAIN: 1.91.0
+      RUSTUP_TOOLCHAIN: 1.94.1
     defaults:
       run:
         working-directory: typescript
@@ -119,7 +119,7 @@ jobs:
   ruby:
     runs-on: [self-hosted, Linux, X64, gagarchive]
     env:
-      RUSTUP_TOOLCHAIN: 1.91.0
+      RUSTUP_TOOLCHAIN: 1.94.1
     defaults:
       run:
         working-directory: ruby

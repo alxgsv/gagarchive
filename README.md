@@ -38,7 +38,7 @@ indexes, Kopia and other tools.
 
 ## Quick start
 
-There are no prebuilt packages yet. Building takes Rust 1.91+ and a C toolchain
+There are no prebuilt packages yet. Building takes Rust 1.94.1+ and a C toolchain
 on macOS or Linux.
 
 ```sh

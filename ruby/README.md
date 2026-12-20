@@ -16,7 +16,7 @@ every method and argument.
 
 ## Install from source
 
-The gems are not on RubyGems.org yet. Building needs Rust 1.91+, a C toolchain
+The gems are not on RubyGems.org yet. Building needs Rust 1.94.1+, a C toolchain
 and libclang. On Linux install `libclang-dev`. Run these commands from this
 directory.
 

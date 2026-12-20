@@ -15,7 +15,7 @@ Local file operations need macOS, Linux or another Unix.
 
 ## Local CLI
 
-Build and install from the repository root with Rust 1.91+ and a C toolchain.
+Build and install from the repository root with Rust 1.94.1+ and a C toolchain.
 
 ```sh
 cargo install --locked --path crates/gaga-cli

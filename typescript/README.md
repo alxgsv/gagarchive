@@ -17,7 +17,7 @@ reads no AWS settings.
 
 ## Install from source
 
-The packages are not on npm yet. Building needs Rust 1.91+, a C toolchain and
+The packages are not on npm yet. Building needs Rust 1.94.1+, a C toolchain and
 Clang with WebAssembly support for the browser package. Run these commands in
 `typescript/`.
 
